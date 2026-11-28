@@ -60,6 +60,20 @@ In R13, all surviving `protocol-tests/atproto/*.test.ts` suites execute **direct
 
 ---
 
+## Field Guide cross-implementation conformance
+
+Selected worked fixtures and edge cases from *AT Protocol Spaces: A Field Guide* (Nick Gerakines, `2026-11-26` edition, Appendices F & G — cross-checked by the guide against `@atproto/space` and Rust `atproto-crates`) are locked in unit and integration tests:
+
+1. **Cryptographic & wire test vectors ([`packages/protocol/src/atproto/field-guide-vectors.test.ts`](../../packages/protocol/src/atproto/field-guide-vectors.test.ts)):**
+   - **LtHash (`Table G.3`):** Verifies the exact empty digest, 3-record incremental set-hash sequence, add+remove cancellation back to the empty digest, and reverse-order permutation independence.
+   - **HPKE KEM-MAC (`Table G.6`):** Verifies the deterministic `exportSecret` (`96523627...`), `parseMacRequest`, and byte-exact RFC 9421 `Atproto-Space-Commit` and `Atproto-Space-Record` MACs plus negative tamper checks.
+   - **Tokens & audience-bound PoP (`Appendix G`, `Tables G.7–G.8`):** Verifies delegation and space-credential JWT claims, audience-bound RFC 9421 credential PoP signatures, and negative audience/key checks.
+2. **High-S P-256 ECDSA PoP interop (`Ch. 3.3`):** WebCrypto and Rust `p256` signers emit non-normalized high-S (`s > n/2`) signatures ~50% of the time. `field-guide-vectors.test.ts`, `apps/group-host/src/repo-store.test.ts`, and `apps/operator/src/operator/security.test.ts` verify high-S P-256 acceptance (including symmetric high-S-first → low-S replay rejection on Operator's `getDmNotifyTarget` and `getSpaceNotifyTarget` endpoints).
+3. **PDS-less `did:web` delegation (`Ch. 5.5`):** `apps/group-host/src/repo-store.test.ts` verifies that a `did:web` member whose DID document publishes `#atproto` without an `#atproto_pds` service entry can self-sign a delegation token (`aud: <groupDid>#atproto_pds`) and sync private spaces (`publicRead: false`), while non-member PDS-less `did:web` callers still receive closed `SpaceNotFound`. *(Limitation: cross-PDS `invite_repo_update` delivery still requires an `#atproto_pds` endpoint on the invitee's DID document.)*
+4. **Canonical 72-hour `spaceRev` checkpoint cutoff (`Ch. 4`):** [`packages/protocol/src/atproto/record-pages.ts`](../../packages/protocol/src/atproto/record-pages.ts) is the single canonical owner of `isWriterCursorStale({ since, sinceListedAt, now, maxCursorAgeMs })`, unconditionally enforcing the `72h` horizon (and future-skew `< 0` guard) on both `sinceListedAt` and `tidTimestampMs(since)` and resetting stale cursors to full writer scans.
+
+---
+
 ## API & authorization mapping (R15 Atmosphere Groups `org.atgrp.*` + `f839c47e` Spaces)
 
 | Capability | Group Workspaces (`apps/group-host` — `org.atgrp.policy`) | Sovereign DMs & Personal `inbox/self` (`TestPds` — `com.atproto.memberspace.policy`) |

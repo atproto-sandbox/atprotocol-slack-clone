@@ -8,6 +8,7 @@ import {
   WRITER_WRITE_TYPE,
   assertBoundedRecordPage,
   fetchRepoOpsPages,
+  isWriterCursorStale,
   listAllSpaceUris,
   listBoundedMembers,
   listBoundedRecords,
@@ -508,6 +509,69 @@ test("listWritersSince handles removals and falls back to full reconcile on Inva
   const expiredTid = tidAtMs(now - WRITER_CURSOR_MAX_AGE_MS - 1_000);
   assert.equal(tidTimestampMs(recentTid), now - 60_000);
   assert.equal(tidTimestampMs("not-a-tid"), null);
+  assert.equal(tidTimestampMs("k222222222222"), null, "non-canonical leading k..z TID must return null");
+  assert.equal(tidTimestampMs("0000000000001"), null, "non-TID base32 characters must return null");
+  assert.equal(tidTimestampMs("2222222222222"), 0, "canonical epoch-0 TID decodes to 0ms");
+
+  // Direct isWriterCursorStale boundary checks (Field Guide Ch. 7.2.4)
+  assert.equal(
+    isWriterCursorStale({ since: tidAtMs(now - WRITER_CURSOR_MAX_AGE_MS + 1), now }),
+    false,
+    "72h - 1ms TID stays incremental",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: tidAtMs(now - WRITER_CURSOR_MAX_AGE_MS), now }),
+    true,
+    "exact 72h TID triggers full reconcile",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: tidAtMs(now + 1_000), now }),
+    true,
+    "future TID triggers full reconcile",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: "not-a-tid", sinceListedAt: now - 1_000, now }),
+    true,
+    "malformed TID triggers full reconcile even with fresh sinceListedAt",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: "0000000000001", sinceListedAt: now - 1_000, now }),
+    true,
+    "non-canonical cursor triggers full reconcile even with fresh sinceListedAt",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: "2222222222222", now }),
+    true,
+    "canonical pre-2020 TID without metadata unconditionally triggers full reconcile",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: expiredTid, sinceListedAt: now - 60_000, now }),
+    true,
+    "fresh sinceListedAt never masks a >=72h TID spaceRev",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: null, now }),
+    false,
+    "null checkpoint without sinceListedAt is not stale",
+  );
+  assert.equal(
+    isWriterCursorStale({ since: null, sinceListedAt: now - WRITER_CURSOR_MAX_AGE_MS, now }),
+    true,
+    "null checkpoint with expired sinceListedAt is stale",
+  );
+
+  // Omitted now & sinceListedAt still enforces 72h TID cutoff against wall-clock Date.now()
+  const wallOldTid = tidAtMs(Date.now() - WRITER_CURSOR_MAX_AGE_MS - 60_000);
+  const wallOldCalls: Array<{ cursor?: string }> = [];
+  const wallOldClient = {
+    query: async (_method: string, params: { cursor?: string }) => {
+      wallOldCalls.push({ cursor: params.cursor });
+      return { repos: [writerWrite("a", recentTid)] };
+    },
+  } as unknown as AtprotoClient;
+  const wallOldResult = await listWritersSince(wallOldClient, { space, since: wallOldTid, maxRepos: 10 });
+  assert.equal(wallOldResult.fullReconcile, true, "omitted now enforces 72h cutoff against Date.now()");
+  assert.equal(wallOldCalls[0]?.cursor, undefined);
 
   // Incremental page with write + removed
   const incrementalCalls: Array<{ cursor?: string }> = [];

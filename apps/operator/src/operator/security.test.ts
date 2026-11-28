@@ -924,6 +924,59 @@ test("verifyDmNotifyCredentialAndProof blocks missing/invalid created, sig->sig2
     refusal(/already been used/),
   );
 
+  // Symmetric high-S-first check (Field Guide Ch. 5.5): high-S accepted first, low-S malleable twin rejected by pop:<hmac> lock
+  const splitLowHigh = (proof: Awaited<ReturnType<typeof signCustomProof>>) => {
+    const origBuf = Buffer.from(proof.sigBytes);
+    const flippedBuf = flipP256SignatureS(origBuf);
+    const origS = BigInt(`0x${origBuf.subarray(32, 64).toString("hex")}`);
+    const highBuf = origS > P256_N / 2n ? origBuf : flippedBuf;
+    const lowBuf = origS > P256_N / 2n ? flippedBuf : origBuf;
+    assert.ok(BigInt(`0x${highBuf.subarray(32, 64).toString("hex")}`) > P256_N / 2n);
+    assert.ok(BigInt(`0x${lowBuf.subarray(32, 64).toString("hex")}`) <= P256_N / 2n);
+    return {
+      highProof: { authorization: proof.authorization, signatureInput: proof.signatureInput, signature: `sig=:${highBuf.toString("base64")}:` },
+      lowProof: { authorization: proof.authorization, signatureInput: proof.signatureInput, signature: `sig=:${lowBuf.toString("base64")}:` },
+    };
+  };
+
+  const credDmHighSFirst = await mintCred();
+  const { highProof: dmHighProof, lowProof: dmLowProof } = splitLowHigh(
+    await signCustomProof(credDmHighSFirst, holderKey, sigParams, "sig"),
+  );
+  await assert.doesNotReject(
+    verifyDmNotifyCredentialAndProof({ space: dmConv, callerDid: bobDid, credential: credDmHighSFirst, proof: dmHighProof }, deps),
+  );
+  await assert.rejects(
+    verifyDmNotifyCredentialAndProof({ space: dmConv, callerDid: bobDid, credential: credDmHighSFirst, proof: dmLowProof }, deps),
+    refusal(/already been used/),
+  );
+
+  // Same symmetric high-S-first check on verifySpaceNotifyCredentialAndProof (personal org.atgrp.inbox/self)
+  const alicePersonalInbox = personalInboxUri(aliceDid) as CredOptions["sub"];
+  const credInboxHighSFirst = await createSpaceCredential({
+    iss: aliceDid,
+    sub: alicePersonalInbox,
+    keyId: holderKid,
+    keypair: aliceAuthorityKey,
+    expiresInSec: 600,
+  });
+  const { highProof: inboxHighProof, lowProof: inboxLowProof } = splitLowHigh(
+    await signCustomProof(credInboxHighSFirst, holderKey, sigParams, "sig"),
+  );
+  await assert.doesNotReject(
+    verifySpaceNotifyCredentialAndProof(
+      { space: alicePersonalInbox, callerDid: aliceDid, credential: credInboxHighSFirst, proof: inboxHighProof },
+      deps,
+    ),
+  );
+  await assert.rejects(
+    verifySpaceNotifyCredentialAndProof(
+      { space: alicePersonalInbox, callerDid: aliceDid, credential: credInboxHighSFirst, proof: inboxLowProof },
+      deps,
+    ),
+    refusal(/already been used/),
+  );
+
   const credCrossProc = await mintCred();
   const crossProcProof = await makeProof(credCrossProc, holderKey);
   const crossProcJti = (JSON.parse(Buffer.from(credCrossProc.split(".")[1]!, "base64url").toString("utf8")) as { jti: string }).jti;

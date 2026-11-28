@@ -5,7 +5,10 @@ import { join } from "node:path";
 import test, { after, beforeEach } from "node:test";
 import { closeDb, getRawDb } from "../lib/db";
 import { dmConversationUri, dmInboxUri, personalInboxUri } from "@flock/protocol/keys";
+import { NOTICE_METHOD } from "@flock/protocol/nsids";
 import { WebhookAuthError } from "./errors";
+import { MethodError, OPERATOR_METHODS } from "./methods";
+import { registrationDeps } from "./registrations";
 import {
   authenticateSpaceNotification,
   authenticateSpaceWebhook,
@@ -162,4 +165,48 @@ test("deriveSpaceNotifyToken issues stateless inv1 tokens exclusively for the ca
   assert.throws(() => authenticateSpaceWebhook(aliceInvites, tok1, key, baseMs + 2 * DM_TOKEN_EPOCH_MS), isWebhookRefusal);
   assert.throws(() => authenticateSpaceWebhook(bobInvites, tok1, key, baseMs), isWebhookRefusal);
   assert.throws(() => authenticateSpaceWebhook(CHANNEL, tok1, key, baseMs), isWebhookRefusal);
+});
+
+test("notifySpaceUpdate #spaceDeleted maps transient authority errors to retryable 503 ServiceUnavailable and non-transient blocked errors to 200", async () => {
+  seedRegistration(CHANNEL, "tok-sd-method", Date.now() + 600_000);
+  const origGrant = registrationDeps.grant;
+  const origConfirm = registrationDeps.confirmSpaceDeleted;
+  try {
+    registrationDeps.grant = async () => ({ did: "did:plc:owner" } as never);
+    registrationDeps.confirmSpaceDeleted = async () => {
+      throw new Error("network timeout");
+    };
+    await assert.rejects(
+      () =>
+        OPERATOR_METHODS[NOTICE_METHOD.notifySpaceUpdate]!.serve({
+          authorization: undefined,
+          params: {},
+          body: {
+            space: CHANNEL,
+            token: "tok-sd-method",
+            update: { $type: "com.atproto.space.notifySpaceUpdate#spaceDeleted" },
+          },
+          signal: new AbortController().signal,
+        }),
+      (err: unknown) => err instanceof MethodError && err.status === 503 && err.error === "ServiceUnavailable",
+    );
+
+    registrationDeps.grant = async () => {
+      throw Object.assign(new Error("no grant"), { name: "AuthorityReauthorizationRequiredError" });
+    };
+    const blockedRes = await OPERATOR_METHODS[NOTICE_METHOD.notifySpaceUpdate]!.serve({
+      authorization: undefined,
+      params: {},
+      body: {
+        space: CHANNEL,
+        token: "tok-sd-method",
+        update: { $type: "com.atproto.space.notifySpaceUpdate#spaceDeleted" },
+      },
+      signal: new AbortController().signal,
+    });
+    assert.equal(blockedRes, undefined, "non-transient blocked #spaceDeleted returns 200 OK");
+  } finally {
+    registrationDeps.grant = origGrant;
+    registrationDeps.confirmSpaceDeleted = origConfirm;
+  }
 });

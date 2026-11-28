@@ -2125,6 +2125,15 @@ export class GroupMigrationService {
         this.db
           .prepare("UPDATE group_account SET auth_epoch = auth_epoch + 1, activated = 0, deactivated_at = ? WHERE did = ?")
           .run(nowMs, params.groupDid);
+        // Once PLC handoff is confirmed, unconditionally retire all pending & leased outbox notices
+        // (bumping row_version and clearing lease_owner so any in-flight POST returning 503 fails its completion fence).
+        this.db
+          .prepare(
+            `UPDATE outbox_notice
+             SET status = 'abandoned', lease_until = NULL, lease_owner = NULL, row_version = row_version + 1
+             WHERE group_did = ? AND status IN ('pending', 'leased')`,
+          )
+          .run(params.groupDid);
         this.db.prepare("DELETE FROM source_migration_lease WHERE group_did = ?").run(params.groupDid);
         this.db.prepare("DELETE FROM migration_session WHERE group_did = ?").run(params.groupDid);
         this.db.prepare("DELETE FROM revoked_migration_jti WHERE group_did = ?").run(params.groupDid);
@@ -4887,8 +4896,9 @@ export class GroupMigrationService {
     services?: Record<string, { type: string; endpoint: string }>;
     operationIdHeader?: string;
     nowMs?: number;
+    now?: () => number;
   }): Promise<{ operation: Operation }> {
-    const nowMs = params.nowMs ?? Date.now();
+    const nowMs = params.nowMs ?? params.now?.() ?? Date.now();
     const nowSec = Math.floor(nowMs / 1000);
     const groupDid = params.session.groupDid;
     if (params.session.sessionKind !== "group") {
@@ -5247,34 +5257,70 @@ export class GroupMigrationService {
           })
           .immediate();
 
+        const liveDrainNow: () => number = params.now ?? (() => Date.now());
+        // Pre-signing cutover drain is strictly scoped to `retry_profile = 'default'` notices, preserving active
+        // leases and NEVER abandoning `syncer_reliable` notices before PLC handoff is confirmed (`finalize-migrated-source`).
         for (let pass = 0; pass < 4; pass += 1) {
+          const passNow = liveDrainNow();
           const pending = (
             this.db
-              .prepare("SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND status IN ('pending', 'leased')")
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND retry_profile = 'default' AND status IN ('pending', 'leased')",
+              )
               .get(groupDid) as { cnt: number }
           ).cnt;
           if (pending === 0) break;
           this.db
-            .prepare("UPDATE outbox_notice SET next_attempt_at = 0, lease_until = NULL WHERE group_did = ? AND status IN ('pending', 'leased')")
-            .run(groupDid);
-          await this.repoStore.flushOutboxNotices({ groupDid, nowMs: commitDecisionNowMs });
+            .prepare(
+              `UPDATE outbox_notice
+               SET next_attempt_at = 0, lease_until = NULL, lease_owner = NULL
+               WHERE group_did = ?
+                 AND retry_profile = 'default'
+                 AND (status = 'pending' OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?)))`,
+            )
+            .run(groupDid, passNow);
+          await this.repoStore.flushOutboxNotices({ groupDid, now: liveDrainNow, retryProfile: "default" });
+          const leasedNow = (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND retry_profile = 'default' AND status = 'leased' AND lease_until > ?",
+              )
+              .get(groupDid, liveDrainNow()) as { cnt: number }
+          ).cnt;
+          if (leasedNow > 0) {
+            await Promise.race([
+              this.repoStore.drainInFlightOutboxFlushes(),
+              new Promise<void>((resolve) => setTimeout(resolve, 150)),
+            ]);
+          }
         }
-        // Abandon any non-responsive peer notices so cutover never hangs indefinitely
-        this.db
-          .prepare("UPDATE outbox_notice SET status = 'abandoned', lease_until = NULL WHERE group_did = ? AND status IN ('pending', 'leased')")
-          .run(groupDid);
       }
 
       const tx = this.db.transaction(() => {
         verifyAuthAndTokenSync(commitDecisionNowMs);
 
-        const pendingOutbox = (
+        if (isCutover) {
+          const drainCheckNow = (params.now ?? (() => Date.now()))();
+          // Atomically abandon only non-leased `default` notices, while preserving live leases & reliable notices.
           this.db
-            .prepare("SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND status IN ('pending', 'leased')")
-            .get(groupDid) as { cnt: number }
-        ).cnt;
-        if (isCutover && pendingOutbox > 0) {
-          throw new GroupHostHttpError(409, "OutboxDrainIncomplete", "Source outbox notices still draining.");
+            .prepare(
+              `UPDATE outbox_notice
+               SET status = 'abandoned', lease_until = NULL, lease_owner = NULL, row_version = row_version + 1
+               WHERE group_did = ?
+                 AND retry_profile = 'default'
+                 AND (status = 'pending' OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?)))`,
+            )
+            .run(groupDid, drainCheckNow);
+          const pendingOutbox = (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND retry_profile = 'default' AND status = 'leased' AND lease_until > ?",
+              )
+              .get(groupDid, drainCheckNow) as { cnt: number }
+          ).cnt;
+          if (pendingOutbox > 0) {
+            throw new GroupHostHttpError(409, "OutboxDrainIncomplete", "Source outbox notices still draining.");
+          }
         }
 
         const delRes = this.db.prepare("DELETE FROM group_action_token WHERE token_hash = ?").run(tokenHash);

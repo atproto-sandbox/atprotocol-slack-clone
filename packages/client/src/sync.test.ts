@@ -2026,8 +2026,8 @@ test("R12 D12.4: listWriters incremental #repoRemoved evicts writer rows and fol
     const { core, store } = syncFor(network, READER, { options: { truthIntervalMs: hugeTruthInterval } });
     await core.syncVerifiedSpace({ space, collections: [COLLECTION.message], truthIntervalMs: hugeTruthInterval });
 
-    // Clean incremental listWritersSince refreshes writersListedAt, so steady <72h incremental polls across >72h total
-    // wall-clock time never trigger a needless >72h writersListedAt full-scan fallback (Opus L3).
+    // Advancing spaceRev between <72h incremental polls refreshes both spaceRev and writersListedAt so polling stays incremental
+    // across >72h wall-clock time; conversely, an unchanged spaceRev that crosses 72h forces an un-cursored full scan (Field Guide Ch. 7.2.4).
     const incrementalCursors: Array<string | undefined> = [];
     network.interceptResponse = ({ method, params, response }) => {
       if (method === "com.atproto.space.listWriters" && params.space === space) {
@@ -2036,13 +2036,88 @@ test("R12 D12.4: listWriters incremental #repoRemoved evicts writer rows and fol
       return response;
     };
     network.advanceClock(Math.floor(WRITER_CURSOR_MAX_AGE_MS * 0.6));
+    await writeMessage(network, ALICE, space, 3, "alice-mid-span");
     await core.syncVerifiedSpace({ space, collections: [COLLECTION.message], truthIntervalMs: hugeTruthInterval });
     assert.equal((await store.getSpace(space))?.writersListedAt, network.now(), "incremental catch-up refreshed writersListedAt");
     network.advanceClock(Math.floor(WRITER_CURSOR_MAX_AGE_MS * 0.6));
     await core.syncVerifiedSpace({ space, collections: [COLLECTION.message], truthIntervalMs: hugeTruthInterval });
     network.interceptResponse = undefined;
     assert.equal(incrementalCursors.length, 2);
-    assert.ok(incrementalCursors.every((c) => c !== undefined), "refreshed writersListedAt kept incremental cursor across 1.2x 72h span");
+    assert.ok(incrementalCursors.every((c) => c !== undefined), "fresh <72h spaceRev + writersListedAt kept incremental cursor across 1.2x 72h span");
+
+    // Unchanged spaceRev crossing 72h (even with fresh writersListedAt from a <72h prior poll!) forces an un-cursored full scan:
+    const unchangedOldCursors: Array<string | undefined> = [];
+    network.interceptResponse = ({ method, params, response }) => {
+      if (method === "com.atproto.space.listWriters" && params.space === space) {
+        unchangedOldCursors.push(typeof params.cursor === "string" ? params.cursor : undefined);
+      }
+      return response;
+    };
+    network.advanceClock(Math.floor(WRITER_CURSOR_MAX_AGE_MS * 0.5));
+    await core.syncVerifiedSpace({ space, collections: [COLLECTION.message], truthIntervalMs: hugeTruthInterval });
+    network.interceptResponse = undefined;
+    assert.equal(unchangedOldCursors[0], undefined, "unchanged spaceRev crossing 72h triggers un-cursored full listBoundedWriters scan");
+
+    // Warm-session stale-cursor purge regression: space is ALREADY open with fresh writersListedAt (< truthIntervalMs),
+    // Bob is removed and his #repoRemoved tombstone is GC'd from the authority, and saved spaceRev is >= 72h old ->
+    // SyncCore must call listWriters WITHOUT the old cursor and purge Bob's cached records!
+    {
+      const warmNet = new FakeNetwork();
+      const warmSpace = await createChannel(warmNet, "warm-stale-purge", [ALICE, BOB, READER]);
+      await writeMessage(warmNet, ALICE, warmSpace, 1, "alice-warm");
+      await writeMessage(warmNet, BOB, warmSpace, 2, "bob-gc-removed");
+      const warmSync = syncFor(warmNet, READER, { options: { truthIntervalMs: hugeTruthInterval } });
+      const initialWarm = await warmSync.core.syncVerifiedSpace({
+        space: warmSpace,
+        collections: [COLLECTION.message],
+        truthIntervalMs: hugeTruthInterval,
+      });
+      assert.equal(initialWarm.records.length, 2);
+
+      // Remove Bob at the authority and simulate tombstone GC (>72h later, #repoRemoved is absent from full listWriters)
+      await warmNet.clientFor(AUTHORITY).procedure("com.atproto.space.deleteRecord", {
+        space: groupMembersUri(AUTHORITY),
+        repo: AUTHORITY,
+        collection: ATGRP_COLLECTION.membership,
+        rkey: BOB,
+      });
+      const oldRevTid = tidNow(warmNet.now() - WRITER_CURSOR_MAX_AGE_MS - 60_000, 0);
+      const currentWarmState = (await warmSync.store.getSpace(warmSpace))!;
+      await warmSync.store.putSpace({
+        ...currentWarmState,
+        spaceRev: oldRevTid,
+        writersListedAt: warmNet.now() - 1_000, // fresh writersListedAt inside truthIntervalMs!
+      });
+
+      const warmCursors: Array<string | undefined> = [];
+      warmNet.interceptResponse = async ({ method, params, response }) => {
+        if (method === "com.atproto.space.listWriters" && params.space === warmSpace) {
+          warmCursors.push(typeof params.cursor === "string" ? params.cursor : undefined);
+          if (response.ok) {
+            const body = (await response.json()) as { repos: Array<{ $type?: string }>; cursor?: string };
+            // Strip #repoRemoved tombstones to model an authority that GC'd removals older than 72h
+            const filtered = body.repos.filter((r) => r.$type !== "com.atproto.space.defs#repoRemoved");
+            return new Response(JSON.stringify({ repos: filtered }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+        }
+        return response;
+      };
+
+      const reconciled = await warmSync.core.syncVerifiedSpace({
+        space: warmSpace,
+        collections: [COLLECTION.message],
+        truthIntervalMs: hugeTruthInterval,
+      });
+      warmNet.interceptResponse = undefined;
+
+      assert.deepEqual(warmCursors, [undefined], "warm session with >=72h spaceRev must never send the stale cursor");
+      assert.deepEqual(reconciled.records.map((r) => r.repo), [ALICE]);
+      assert.deepEqual(await warmSync.store.records(warmSpace, COLLECTION.message, BOB), []);
+      assert.equal((await warmSync.store.getWriter(warmSpace, BOB))?.syncedRev, null);
+    }
 
     // Simulate a GC'd removal when writersListedAt is >72h old: intercept incremental cursor call if it were attempted (it must NOT be!).
     const cursorsSeen: Array<string | undefined> = [];
@@ -2073,6 +2148,9 @@ test("R12 D12.4: listWriters incremental #repoRemoved evicts writer rows and fol
     assert.equal(tidCursors[0], undefined, ">72h TID spaceRev forces full listBoundedWriters scan");
 
     // InvalidCursor from listWriters(cursor) falls back seamlessly to un-cursored full listBoundedWriters scan and catches GC'd removals.
+    // First advance spaceRev to current clock via a fresh write + sync so the stored cursor is <72h old and will be sent on the next incremental call.
+    await writeMessage(network, ALICE, space, 4, "alice-fresh-for-invalid-cursor");
+    await core.syncVerifiedSpace({ space, collections: [COLLECTION.message], truthIntervalMs: hugeTruthInterval });
     let rejectCursorOnce = true;
     const invalidCursorCalls: Array<string | undefined> = [];
     await network.clientFor(AUTHORITY).procedure("com.atproto.space.deleteRecord", {
@@ -2105,7 +2183,7 @@ test("R12 D12.4: listWriters incremental #repoRemoved evicts writer rows and fol
     const reconciled = await core.syncVerifiedSpace({ space, collections: [COLLECTION.message], truthIntervalMs: hugeTruthInterval });
     network.interceptResponse = undefined;
     assert.equal(invalidCursorCalls.length >= 2 && invalidCursorCalls[0] !== undefined && invalidCursorCalls[1] === undefined, true);
-    assert.deepEqual(reconciled.records.map((r) => r.repo), [ALICE], "InvalidCursor fallback reconciles full writer set and purges GC'd Bob");
+    assert.deepEqual([...new Set(reconciled.records.map((r) => r.repo))], [ALICE], "InvalidCursor fallback reconciles full writer set and purges GC'd Bob");
   }
 });
 
@@ -2318,4 +2396,92 @@ test("Round 16 Fix #3: delayed writer scan excluding B superseded by invalidatio
     true,
     "Space writer listing must include re-admitted Bob without regressing to the invalidated scan",
   );
+
+  // Stale-cursor reset (`cursorReset === true`) delayed behind a concurrent client advancing persisted SpaceState:
+  // epoch / revision / writer-generation guards must prevent clobbering newer persisted state or purging a re-added writer!
+  {
+    const net2 = new FakeNetwork();
+    const space2 = await createChannel(net2, "r16-stale-cursor-cas", [ALICE, BOB, READER]);
+    await writeMessage(net2, ALICE, space2, 1, "alice-cas");
+    await writeMessage(net2, BOB, space2, 2, "bob-cas-1");
+
+    const sharedStore = new MemoryStore();
+    const { core: clientA } = syncFor(net2, READER, {
+      store: sharedStore,
+      options: { truthIntervalMs: WRITER_CURSOR_MAX_AGE_MS * 4 },
+    });
+    const { core: clientB } = syncFor(net2, READER, {
+      store: sharedStore,
+      options: { truthIntervalMs: WRITER_CURSOR_MAX_AGE_MS * 4 },
+    });
+
+    await clientA.syncVerifiedSpace({ space: space2, collections: [COLLECTION.message] });
+
+    // Remove Bob, seed a >72h spaceRev so clientA enters the `cursorReset = true` full-scan path, and pause its scan mid-flight!
+    await net2.clientFor(AUTHORITY).procedure("com.atproto.space.deleteRecord", {
+      space: groupMembersUri(AUTHORITY),
+      repo: AUTHORITY,
+      collection: ATGRP_COLLECTION.membership,
+      rkey: BOB,
+    });
+    const prevState = (await sharedStore.getSpace(space2))!;
+    await sharedStore.putSpace({
+      ...prevState,
+      spaceRev: tidNow(net2.now() - WRITER_CURSOR_MAX_AGE_MS - 60_000, 0),
+      writersListedAt: net2.now(),
+    });
+
+    let releaseA!: () => void;
+    const gateA = new Promise<void>((resolve) => {
+      releaseA = resolve;
+    });
+    let hitA!: () => void;
+    const aPaused = new Promise<void>((resolve) => {
+      hitA = resolve;
+    });
+    let holdFirst = true;
+    net2.interceptResponse = ({ method, params, response }) => {
+      if (holdFirst && method === "com.atproto.space.listWriters" && params.space === space2) {
+        holdFirst = false;
+        hitA();
+        return gateA.then(() => response);
+      }
+      return response;
+    };
+
+    const aPromise = clientA.writers(space2);
+    await aPaused;
+
+    // While clientA's stale-cursor scan (excluding Bob) is paused, re-admit Bob, write a new message, and let clientB sync to the newer state!
+    await net2.clientFor(AUTHORITY).procedure("com.atproto.space.putRecord", {
+      space: groupMembersUri(AUTHORITY),
+      repo: AUTHORITY,
+      collection: ATGRP_COLLECTION.membership,
+      rkey: BOB,
+      record: {
+        $type: ATGRP_COLLECTION.membership,
+        roles: ["member", channelRoleKey("r16-stale-cursor-cas")],
+        createdAt: "2026-11-10T12:10:00.000Z",
+      },
+    });
+    await writeMessage(net2, BOB, space2, 3, "bob-cas-2");
+    const bResult = await clientB.syncVerifiedSpace({ space: space2, collections: [COLLECTION.message] });
+    assert.equal(bResult.complete, true);
+    const revAfterB = (await sharedStore.getSpace(space2))?.spaceRev;
+    assert.ok(revAfterB);
+
+    releaseA();
+    await aPromise;
+    net2.interceptResponse = undefined;
+
+    const bobRecordsAfter = await sharedStore.records(space2, COLLECTION.message, BOB);
+    assert.deepEqual(
+      bobRecordsAfter.map((r) => r.value.text).sort(),
+      ["bob-cas-1", "bob-cas-2"],
+      "Delayed stale-cursor reset must not purge Bob's records after clientB advanced SpaceState",
+    );
+    const spaceAfter = await sharedStore.getSpace(space2);
+    assert.equal(spaceAfter?.writers.some((w) => w.did === BOB), true);
+    assert.ok(spaceAfter?.spaceRev && spaceAfter.spaceRev >= revAfterB);
+  }
 });

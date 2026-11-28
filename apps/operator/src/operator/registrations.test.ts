@@ -23,7 +23,13 @@ import type { SpaceNotifyTarget } from "../atproto/space-credential";
 import { parseWorkspaceRef, type OperatorActor } from "./actor";
 import { AUTHORITY_SUSPENDED_BACKOFF_MS, resetAuthoritySuspensionForTests } from "./authority-suspension";
 import { isRegisteredSpace, mayFollow, type MemberAccessDeps } from "./member-access";
-import { purgeSpaceNotifications, readNotices, recordWriteNotification } from "./notices";
+import {
+  advanceSpaceRev,
+  purgeSpaceNotifications,
+  readNotices,
+  recordOperatorWebhookWrite,
+  recordWriteNotification,
+} from "./notices";
 import {
   afterOperation,
   computeRenewWithinMs,
@@ -31,12 +37,16 @@ import {
   flushPendingRenewals,
   handleRegistrationExpiredNotice,
   handleSpaceDeletedNotice,
+  IDLE_REGISTRATION_WINDOW_MS,
+  IDLE_SAFETY_RENEW_MS,
+  isParkEligible,
   LONGEST_RETRY_MS,
   refreshWorkspaceRegistrations,
   registrationDeps,
   registrationProblems,
   registerSpace,
   renewSpaceRegistration,
+  RENEWAL_CLAIM_LEASE_MS,
   RENEW_WITHIN_MS,
   sweepDueRegistrations,
   sweepRegistrations,
@@ -63,6 +73,7 @@ beforeEach(() => {
   resetAuthoritySuspensionForTests();
   for (const table of [
     "notification_registration",
+    "notification_registration_archive",
     "notification_registration_failure",
     "space_notification",
     "oauth_request_lock",
@@ -96,11 +107,21 @@ type RegistrationRow = {
   token: string;
   last_space_rev: string | null;
   workspace_uri: string | null;
+  generation: number;
+  last_activity_at: number;
+  dormant_at: number | null;
+  ttl_ms: number;
+  renew_lease_owner: string | null;
+  renew_lease_until: number | null;
 };
 
 const registrationRow = (space: string): RegistrationRow | undefined =>
   getRawDb()
-    .prepare("SELECT expires_at, renew_at, token, last_space_rev, workspace_uri FROM notification_registration WHERE service_ref=? AND space_uri=?")
+    .prepare(
+      `SELECT expires_at, renew_at, token, last_space_rev, workspace_uri, generation,
+              last_activity_at, dormant_at, ttl_ms, renew_lease_owner, renew_lease_until
+       FROM notification_registration WHERE service_ref=? AND space_uri=?`,
+    )
     .get(SERVICE_REF, space) as RegistrationRow | undefined;
 
 const expiry = (space: string): number | undefined => registrationRow(space)?.expires_at;
@@ -336,7 +357,7 @@ test("handleRegistrationExpiredNotice marks renew_at=0, emits wake, and renews a
   assert.equal(notifyCalls[0]?.notify.token, originalToken);
 });
 
-test("handleSpaceDeletedNotice refuses to purge unless authority authorizeSpaceSync confirms SpaceDeleted", async () => {
+test("handleSpaceDeletedNotice distinguishes deleted, live, blocked, and unavailable outcomes and fences against replacement registrations", async () => {
   const { deps, setConfirmDeleted } = authority();
   const memberDid = plcDid("memberreg");
   await registerSpace(session, WORKSPACE, GENERAL, deps);
@@ -349,30 +370,56 @@ test("handleSpaceDeletedNotice refuses to purge unless authority authorizeSpaceS
   assert.equal(await mayFollow(GENERAL, memberDid, access), true);
 
   setConfirmDeleted(false);
-  assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), false);
+  assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), "live");
   assert.ok(registrationRow(GENERAL));
 
+  // Transient error -> "unavailable" (caller maps to 503 ServiceUnavailable so Group Host retries)
+  setConfirmDeleted(async () => {
+    throw new XrpcError(503, "Service unavailable", "ServiceUnavailable");
+  });
+  assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), "unavailable");
+  assert.ok(registrationRow(GENERAL), "state kept on transient 503");
+
+  // Non-transient human-intervention errors -> "blocked" (recorded as failure problem, state intact)
   for (const err of [
-    new XrpcError(503, "Service unavailable", "ServiceUnavailable"),
     new XrpcError(400, "Repo takendown", "RepoTakendown"),
     new XrpcError(400, "Repo deactivated", "RepoDeactivated"),
   ]) {
     setConfirmDeleted(async () => {
       throw err;
     });
-    assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), false);
+    assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), "blocked");
     assert.ok(registrationRow(GENERAL), `state kept on ${err.code}`);
+    assert.ok(registrationProblems(WORKSPACE, deps.now()).some((p) => p.space === GENERAL));
   }
   const savedGrant = deps.grant;
   deps.grant = async () => {
     throw Object.assign(new Error("no grant"), { name: "AuthorityReauthorizationRequiredError" });
   };
-  assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), false);
+  assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), "blocked");
   assert.ok(registrationRow(GENERAL));
   deps.grant = savedGrant;
 
+  // Delayed-confirmation replacement fence: if a replacement registration (higher generation/new token) takes over,
+  // an older webhook's expected (token, generation) MUST NOT purge the replacement!
+  const snap = registrationRow(GENERAL)!;
+  getRawDb()
+    .prepare("UPDATE notification_registration SET generation = generation + 1, token = 'replacement-tok' WHERE space_uri = ?")
+    .run(GENERAL);
   setConfirmDeleted(true);
-  assert.equal(await handleSpaceDeletedNotice(GENERAL, deps), true);
+  assert.equal(
+    await handleSpaceDeletedNotice(GENERAL, deps, { expectedToken: snap.token, expectedGeneration: snap.generation }),
+    "live",
+    "stale expectedToken/expectedGeneration must not purge replacement registration",
+  );
+  assert.equal(registrationRow(GENERAL)?.token, "replacement-tok");
+
+  // Confirm with matching (token, generation) -> "deleted" and purges atomically
+  const replaced = registrationRow(GENERAL)!;
+  assert.equal(
+    await handleSpaceDeletedNotice(GENERAL, deps, { expectedToken: replaced.token, expectedGeneration: replaced.generation }),
+    "deleted",
+  );
   assert.equal(registrationRow(GENERAL), undefined);
   assert.equal(isRegisteredSpace(GENERAL), false);
   assert.equal((getRawDb().prepare("SELECT count(*) AS count FROM space_notification WHERE space_uri=?").get(GENERAL) as { count: number }).count, 0);
@@ -410,21 +457,75 @@ test("two operator processes do not run discovery sweep at once, and discovery r
   assert.notEqual(await sweepRegistrations(deps), null);
 });
 
-test("an idle workspace keeps its 10-minute registrations continuously alive via the 60s due-renewal loop with zero token rotations", async () => {
-  const { deps, clock } = authority();
+test("hybrid renewal lifecycle: stays warm for 30m with zero token rotations, parks dormant with zero PDS/grant calls, wakes on #registrationExpired, and renews+reparks at 6h safety net", async () => {
+  const auth = authority();
+  const { deps, clock, notifyCalls, spaceRevs, resetGrantCalls } = auth;
   await sweepRegistrations(deps);
   const initialTokens = new Map([WORKSPACE, INBOX, GENERAL].map((sp) => [sp, registrationRow(sp)!.token]));
 
   const start = clock.now;
-  while (clock.now - start < 3 * 60 * 60 * 1000) {
+  let parkedAt: number | null = null;
+  let callsAtPark = 0;
+  let grantsAtPark = 0;
+
+  // Drive the 60s due-renewal loop for 3+ hours
+  while (clock.now - start < 3 * 60 * 60 * 1000 + 5 * 60 * 1000) {
     clock.now += 60_000;
     await sweepDueRegistrations(deps);
+    const elapsed = clock.now - start;
+
     for (const space of [WORKSPACE, INBOX, GENERAL]) {
       const row = registrationRow(space)!;
-      assert.ok(row.expires_at > clock.now, `${space} remains unexpired at +${(clock.now - start) / 60_000} min`);
       assert.equal(row.token, initialTokens.get(space), `${space} reuses its initial token`);
     }
+
+    if (elapsed < IDLE_REGISTRATION_WINDOW_MS) {
+      // During the 30-minute active warm window, registrations stay proactively renewed and unexpired
+      for (const space of [WORKSPACE, INBOX, GENERAL]) {
+        const row = registrationRow(space)!;
+        assert.equal(row.dormant_at, null, `${space} stays warm before 30m idle`);
+        assert.ok(row.expires_at > clock.now, `${space} remains unexpired while warm at +${elapsed / 60_000} min`);
+      }
+    } else if (parkedAt === null && registrationRow(GENERAL)!.dormant_at !== null) {
+      parkedAt = clock.now;
+      callsAtPark = notifyCalls.length;
+      grantsAtPark = auth.grantCalls;
+      for (const space of [WORKSPACE, INBOX, GENERAL]) {
+        const row = registrationRow(space)!;
+        assert.equal(row.dormant_at, parkedAt);
+        assert.equal(row.renew_at, parkedAt + IDLE_SAFETY_RENEW_MS);
+      }
+    } else if (parkedAt !== null) {
+      // While dormant: zero authorizeSpaceSync calls, zero grant restores, zero reported problems!
+      assert.equal(notifyCalls.length, callsAtPark, "zero authorizeSpaceSync calls while dormant");
+      assert.equal(auth.grantCalls, grantsAtPark, "zero grant restores while dormant");
+      assert.deepEqual(registrationProblems(WORKSPACE, clock.now), [], "healthy dormant spaces report zero problems");
+    }
   }
+  assert.ok(parkedAt !== null, "idle workspace must park dormant once due after >= 30m idle");
+
+  // Wake GENERAL immediately on #registrationExpired reusing the exact same token
+  const beforeWakeCalls = notifyCalls.length;
+  handleRegistrationExpiredNotice(GENERAL, "3kabcdefghij8", deps, initialTokens.get(GENERAL)!);
+  await flushPendingRenewals();
+  assert.equal(notifyCalls.length, beforeWakeCalls + 1);
+  assert.equal(notifyCalls.at(-1)?.notify.token, initialTokens.get(GENERAL));
+  const wokenGen = registrationRow(GENERAL)!;
+  assert.equal(wokenGen.dormant_at, null, "#registrationExpired wakes space back to warm");
+  assert.equal(wokenGen.expires_at, clock.now + TEN_MIN);
+
+  // Advance to the 6-hour safety-net deadline for still-idle WORKSPACE & INBOX:
+  // safety-net renewal emits wake on spaceRev advance and IMMEDIATELY re-parks when still idle!
+  spaceRevs.set(WORKSPACE, "3kzzzzzzzzzz2");
+  const headBeforeSafety = readNotices([]).head;
+  resetGrantCalls();
+  clock.now = parkedAt + IDLE_SAFETY_RENEW_MS;
+  await sweepDueRegistrations(deps);
+  assert.equal(readNotices([]).head, headBeforeSafety + 1, "safety-net renewal emits wake on spaceRev advance");
+  const wsAfterSafety = registrationRow(WORKSPACE)!;
+  assert.equal(wsAfterSafety.token, initialTokens.get(WORKSPACE));
+  assert.equal(wsAfterSafety.dormant_at, clock.now, "still-idle space re-parks immediately after safety-net renewal");
+  assert.equal(wsAfterSafety.renew_at, clock.now + IDLE_SAFETY_RENEW_MS);
 });
 
 test("a registration that ran out while the operator was down is reported meanwhile, and restored by the next sweep", async () => {
@@ -762,7 +863,7 @@ test("sweepDueRegistrations stops after 1 suspended request for an authority, bu
   assert.deepEqual(registrationProblems(WORKSPACE, clock.now), []);
 });
 
-test("two operator processes racing initial registerSpace claim and confirm the exact same winning token", async () => {
+test("two operator processes racing initial registerSpace enforce single-owner DB claim lease and reuse the exact same winning token on retry", async () => {
   const raceSpace = channelUri(GROUP, "cross-process-race");
   const registrationsPath = fileURLToPath(new URL("./registrations.ts", import.meta.url));
   const helperPath = fileURLToPath(new URL("./testing/fake-group-session.ts", import.meta.url));
@@ -778,61 +879,68 @@ test("two operator processes racing initial registerSpace claim and confirm the 
 
   const parentSeenTokens: string[] = [];
   const parentDeps = authority().deps;
-  const baseRegister = parentDeps.register;
-  parentDeps.register = async (sess, sp, notify) => {
+  parentDeps.now = () => Date.now();
+  parentDeps.register = async (_sess, _sp, notify) => {
     parentSeenTokens.push(notify.token);
     markParentClaimed();
     await parentGate;
-    return baseRegister(sess, sp, notify);
+    throw new XrpcError(503, "transient parent failure", "ServiceUnavailable");
   };
 
   const parentPromise = registerSpace(session, WORKSPACE, raceSpace, parentDeps);
   await parentClaimed;
 
-  const childToken = await new Promise<string>((resolve, reject) => {
-    const script = `
-      import { registerSpace } from ${JSON.stringify(registrationsPath)};
-      import { fakeGroupHost, plcDid } from ${JSON.stringify(helperPath)};
-      import { closeDb } from ${JSON.stringify(fileURLToPath(new URL("../lib/db.ts", import.meta.url)))};
-      const { session } = await fakeGroupHost(${JSON.stringify(GROUP)}, { creatorDid: plcDid("adminreg") });
-      let observed = "";
-      const ok = await registerSpace(session, ${JSON.stringify(WORKSPACE)}, ${JSON.stringify(raceSpace)}, {
-        now: () => Date.now(),
-        register: async (_s, _sp, notify) => {
-          observed = notify.token;
-          return { expiresAt: Date.now() + 600_000, ttlMs: 600_000 };
-        },
+  const runChildRegister = () =>
+    new Promise<{ ok: boolean; observed: string }>((resolve, reject) => {
+      const script = `
+        import { registerSpace } from ${JSON.stringify(registrationsPath)};
+        import { fakeGroupHost, plcDid } from ${JSON.stringify(helperPath)};
+        import { closeDb } from ${JSON.stringify(fileURLToPath(new URL("../lib/db.ts", import.meta.url)))};
+        const { session } = await fakeGroupHost(${JSON.stringify(GROUP)}, { creatorDid: plcDid("adminreg") });
+        let observed = "";
+        const ok = await registerSpace(session, ${JSON.stringify(WORKSPACE)}, ${JSON.stringify(raceSpace)}, {
+          now: () => Date.now(),
+          register: async (_s, _sp, notify) => {
+            observed = notify.token;
+            return { expiresAt: Date.now() + 600_000, ttlMs: 600_000 };
+          },
+        });
+        closeDb();
+        process.stdout.write(JSON.stringify({ ok, observed }));
+      `;
+      const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
+        cwd: process.cwd(),
+        env: { ...process.env },
+        stdio: ["ignore", "pipe", "pipe"],
       });
-      closeDb();
-      if (!ok) process.exit(2);
-      process.stdout.write(observed);
-    `;
-    const child = spawn(process.execPath, ["--import", "tsx", "--input-type=module", "-e", script], {
-      cwd: process.cwd(),
-      env: { ...process.env },
-      stdio: ["ignore", "pipe", "pipe"],
+      let stdout = "";
+      let stderr = "";
+      child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+        stdout += chunk;
+      });
+      child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+        stderr += chunk;
+      });
+      child.once("error", reject);
+      child.once("close", (code) => {
+        if (code === 0) resolve(JSON.parse(stdout.trim()) as { ok: boolean; observed: string });
+        else reject(new Error(`Child registerSpace exited ${code}: ${stderr}`));
+      });
     });
-    let stdout = "";
-    let stderr = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
-      stdout += chunk;
-    });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
-      stderr += chunk;
-    });
-    child.once("error", reject);
-    child.once("close", (code) => {
-      if (code === 0) resolve(stdout.trim());
-      else reject(new Error(`Child registerSpace exited ${code}: ${stderr}`));
-    });
-  });
 
+  // While parent holds the active DB claim lease, child skips without calling authorizeSpaceSync!
+  const duringLease = await runChildRegister();
+  assert.deepEqual(duringLease, { ok: false, observed: "" });
+
+  // Once parent fails and releases its lease (retaining the staged placeholder token), child claims and confirms the exact same token!
   releaseParent();
-  assert.equal(await parentPromise, true);
+  assert.equal(await parentPromise, false);
+  const afterRelease = await runChildRegister();
+  assert.equal(afterRelease.ok, true);
+  assert.equal(afterRelease.observed, parentSeenTokens[0], "retry across processes observes and confirms the exact same winning token");
 
   const stored = registrationRow(raceSpace);
   assert.ok(stored && stored.token.length >= 43);
-  assert.equal(parentSeenTokens[0], childToken, "both racing processes observe and confirm the exact same winning token");
   assert.equal(stored.token, parentSeenTokens[0]);
 });
 
@@ -861,6 +969,7 @@ test("in-flight renewal awaiting a deferred grant or PDS authorizeSpaceSync whil
       return session;
     };
 
+    getRawDb().prepare("UPDATE notification_registration SET renew_at = 0 WHERE space_uri = ?").run(targetSpace);
     const renewing = renewSpaceRegistration(targetSpace, deps);
     await entered;
 
@@ -903,6 +1012,7 @@ test("in-flight renewal awaiting a deferred grant or PDS authorizeSpaceSync whil
       return typeof res === "number" ? { expiresAt: res, spaceRev: "3kzzzzzzzzzz7" } : { ...res, spaceRev: "3kzzzzzzzzzz7" };
     };
 
+    getRawDb().prepare("UPDATE notification_registration SET renew_at = 0 WHERE space_uri = ?").run(targetSpace);
     const renewing = renewSpaceRegistration(targetSpace, deps);
     await entered;
 
@@ -955,5 +1065,513 @@ test("refreshWorkspaceRegistrations clears authority suspension, bypasses failur
   assert.equal(isRegisteredSpace(archived), false, "removed/archived space registration dropped");
 });
 
+test("Wave 3B: missed parking window under held RENEW_SWEEP_LEASE, dormant failure/overdue reporting, discovery sweep non-wake, and clock-rollback normalization", async () => {
+  const { deps, clock, notifyCalls } = authority();
+  await registerSpace(session, WORKSPACE, GENERAL, deps);
+  notifyCalls.length = 0;
+
+  // 1. Missed parking window via held RENEW_SWEEP_LEASE -> skipped tick -> expires -> renewed next cycle -> parked cleanly on following due cycle
+  clock.now += IDLE_REGISTRATION_WINDOW_MS;
+  getRawDb()
+    .prepare("INSERT OR REPLACE INTO oauth_request_lock (name, token, expires_at) VALUES ('notice-registration-renew', 'other-worker', ?)")
+    .run(Math.floor(clock.now / 1000) + 120);
+  assert.equal(await sweepDueRegistrations(deps), null, "sweep skipped while another worker holds RENEW_SWEEP_LEASE");
+  assert.equal(registrationRow(GENERAL)!.dormant_at, null);
+
+  // Release lock after expiry -> row is now expired (expires_at <= now), so it is NOT park-eligible and renews first (and immediately re-parks since still idle >= 30m)!
+  getRawDb().prepare("DELETE FROM oauth_request_lock WHERE name = 'notice-registration-renew'").run();
+  assert.equal(
+    isParkEligible(
+      {
+        token: registrationRow(GENERAL)!.token,
+        hasFailure: false,
+        dormant_at: null,
+        expires_at: registrationRow(GENERAL)!.expires_at,
+        last_activity_at: registrationRow(GENERAL)!.last_activity_at,
+      },
+      clock.now,
+    ),
+    false,
+    "expired row is not park-eligible",
+  );
+  const resAfterLease = await sweepDueRegistrations(deps);
+  assert.equal(resAfterLease?.registered, 1);
+  assert.equal(registrationRow(GENERAL)!.dormant_at, clock.now, "still-idle row parks cleanly right after catching up");
+
+  // 2. Discovery sweep (sweepRegistrations) does NOT reset last_activity_at or kick a dormant row back to warm!
+  const beforeDisc = registrationRow(GENERAL)!;
+  clock.now += 31 * 60 * 1000;
+  deps.activeSpaces = async () => [GENERAL];
+  const discReport = await sweepRegistrations(deps);
+  assert.deepEqual(discReport, { registered: 0, failed: 0, skipped: [] });
+  const afterDisc = registrationRow(GENERAL)!;
+  assert.equal(afterDisc.dormant_at, beforeDisc.dormant_at, "discovery sweep keeps dormant row dormant");
+  assert.equal(afterDisc.last_activity_at, beforeDisc.last_activity_at, "discovery sweep does not reset last_activity_at");
+
+  // 3. Overdue dormant row (now >= renew_at after 6h downtime) AND failed dormant row are both reported by registrationProblems!
+  const parkedRenewAt = afterDisc.renew_at;
+  assert.deepEqual(registrationProblems(WORKSPACE, parkedRenewAt - 1_000), [], "healthy dormant row before 6h deadline reports no problem");
+  const overdueProblems = registrationProblems(WORKSPACE, parkedRenewAt);
+  assert.equal(overdueProblems.length, 1);
+  assert.equal(overdueProblems[0]!.space, GENERAL);
+  assert.ok(overdueProblems[0]!.expiredAt);
+
+  // Failed dormant row (even before 6h renew_at) is also reported!
+  getRawDb()
+    .prepare("INSERT INTO notification_registration_failure (space_uri, workspace_uri, failures, next_attempt_at, last_error) VALUES (?, ?, 1, ?, 'XRPCError 503')")
+    .run(GENERAL, WORKSPACE, parkedRenewAt - 10_000);
+  const failedDormantProblems = registrationProblems(WORKSPACE, parkedRenewAt - 60_000);
+  assert.equal(failedDormantProblems.length, 1);
+  assert.equal(failedDormantProblems[0]!.failures, 1);
+  getRawDb().prepare("DELETE FROM notification_registration_failure WHERE space_uri = ?").run(GENERAL);
+
+  // 4. Backward clock rollback on a dormant row with ZERO webhooks pulls renew_at back within now + 6h without racing an active lease!
+  const rolledBackNow = clock.now - 24 * 60 * 60 * 1000;
+  const leasedSpace = channelUri(GROUP, "dormant-leased");
+  getRawDb()
+    .prepare(
+      `INSERT INTO notification_registration
+         (service_ref, space_uri, expires_at, workspace_uri, token, renew_at, generation, last_activity_at, dormant_at, ttl_ms, renew_lease_owner, renew_lease_until)
+       VALUES (?, ?, ?, ?, 'tok-leased', ?, 1, ?, ?, 600000, 'active-owner', ?)`,
+    )
+    .run(
+      SERVICE_REF,
+      leasedSpace,
+      clock.now + TEN_MIN,
+      WORKSPACE,
+      clock.now + IDLE_SAFETY_RENEW_MS,
+      clock.now,
+      clock.now,
+      rolledBackNow + 60_000,
+    );
+  const origNow = deps.now;
+  deps.now = () => rolledBackNow;
+  await sweepDueRegistrations(deps);
+  deps.now = origNow;
+
+  const normalizedGen = registrationRow(GENERAL)!;
+  assert.equal(normalizedGen.renew_at, rolledBackNow + IDLE_SAFETY_RENEW_MS, "unleased dormant row pulled back within now + 6h");
+  assert.equal(normalizedGen.dormant_at, rolledBackNow);
+  assert.ok(normalizedGen.last_activity_at <= rolledBackNow);
+
+  const untouchedLeased = registrationRow(leasedSpace)!;
+  assert.equal(
+    untouchedLeased.renew_at,
+    clock.now + IDLE_SAFETY_RENEW_MS,
+    "actively leased dormant row must NOT be mutated by rollback normalization",
+  );
+});
+
+test("Wave 3B: two-sided monotonic archive & replacement fencing across sweepRegistrations, refreshWorkspaceRegistrations, and backward clock rollbacks", async () => {
+  // 1. Discovery snapshot before archive + backward clock rollback -> monotonic archive_seq STILL blocks staging!
+  {
+    const { deps, clock, notifyCalls } = authority();
+    const ch = channelUri(GROUP, "archive-rollback");
+    deps.activeSpaces = async () => {
+      // Concurrently archive `ch` AFTER discovery snapshot AND roll the clock backward!
+      await unregisterSpace(session, ch);
+      clock.now -= 10 * 60 * 1000;
+      return [ch];
+    };
+    await sweepRegistrations(deps);
+    assert.equal(registrationRow(ch), undefined, "monotonic archive_seq blocks stale discovery staging even across backward clock rollback");
+    assert.equal(notifyCalls.length, 0);
+  }
+
+  // 2. refreshWorkspaceRegistrations snapshot before archive -> monotonic archive_seq blocks staging!
+  {
+    const { deps, notifyCalls } = authority();
+    const ch = channelUri(GROUP, "refresh-archive-race");
+    deps.activeSpaces = async () => {
+      await unregisterSpace(session, ch);
+      return [ch];
+    };
+    const res = await refreshWorkspaceRegistrations(session, WORKSPACE, deps);
+    assert.deepEqual(res, { registered: 0, failed: 1 });
+    assert.equal(registrationRow(ch), undefined, "monotonic archive_seq blocks stale refreshWorkspaceRegistrations staging");
+    assert.equal(notifyCalls.length, 0);
+  }
+
+  // 3. Replacement registration created between snapshot and purge -> (expectedToken, expectedGeneration) protects replacement!
+  for (const mode of ["sweep", "refresh"] as const) {
+    getRawDb().prepare("DELETE FROM notification_registration").run();
+    getRawDb().prepare("DELETE FROM notification_registration_archive").run();
+    getRawDb().prepare("DELETE FROM oauth_request_lock").run();
+    const { deps } = authority();
+    const ch = channelUri(GROUP, `replace-race-${mode}`);
+    assert.equal(await registerSpace(session, WORKSPACE, ch, deps), true);
+    const oldToken = registrationRow(ch)!.token;
+
+    deps.activeSpaces = async () => {
+      // Archive & re-create with a brand-new token between snapshot and removal!
+      await unregisterSpace(session, ch);
+      assert.equal(await registerSpace(session, WORKSPACE, ch, deps, { markActive: true, allowUnarchive: true }), true);
+      return [];
+    };
+
+    if (mode === "sweep") {
+      await sweepRegistrations(deps);
+    } else {
+      await refreshWorkspaceRegistrations(session, WORKSPACE, deps);
+    }
+    const surviving = registrationRow(ch);
+    assert.ok(surviving, `${mode}: replacement registration must NOT be deleted by stale snapshot purge`);
+    assert.notEqual(surviving.token, oldToken);
+  }
+});
+
+test("Wave 3B: symmetric replay-safe afterOperation guards pre-upgrade archives, first-fence races, disable->enable->replay, and paused isSpaceActive concurrent re-enable with claim contention", async () => {
+  // 1. Pre-upgrade archive (empty archive table) + replayed createChannel -> live check blocks re-registration;
+  //    AND first archive fence committed between snapshotArchiveSeq and staging -> seq > snapshotArchiveSeq blocks staging;
+  //    AND still-active creation retry succeeds!
+  {
+    const { deps, notifyCalls } = authority();
+    const chPreUpgrade = channelUri(GROUP, "pre-upgrade-archived");
+    const chFirstFence = channelUri(GROUP, "first-fence-race");
+    const chStillActive = channelUri(GROUP, "still-active");
+
+    deps.isSpaceActive = async (_s, _w, sp) => {
+      if (sp === chPreUpgrade) return false;
+      if (sp === chFirstFence) {
+        // Archive commits while isSpaceActive is in flight (first archive fence ever, seq 0 -> 1!)
+        await unregisterSpace(session, chFirstFence);
+        return true;
+      }
+      return sp === chStillActive;
+    };
+
+    await afterOperation(
+      actor,
+      { createsSpaces: () => [chPreUpgrade, chFirstFence, chStillActive] },
+      { kind: "createChannel" },
+      { state: "completed" },
+      deps,
+    );
+    assert.equal(registrationRow(chPreUpgrade), undefined, "pre-upgrade archive blocked by live isSpaceActive check");
+    assert.equal(registrationRow(chFirstFence), undefined, "first archive fence committed during isSpaceActive blocks staging");
+    assert.ok(registrationRow(chStillActive), "active channel creation registers cleanly");
+    assert.equal(notifyCalls.length, 1);
+  }
+
+  // 2. disableExtension -> enableExtension -> replay disableExtension preserves live registration & notices untouched (no purge, no fence)!
+  {
+    const { deps } = authority();
+    const extSpace = tasksSpaceUri(GROUP, "self");
+    assert.equal(await registerSpace(session, WORKSPACE, extSpace, deps), true);
+    recordWriteNotification({ space: extSpace, repo: GROUP, repoRev: "3kabcdefghij2" });
+    deps.isSpaceActive = async () => true;
+
+    await afterOperation(
+      actor,
+      { archivesSpaces: () => [extSpace] },
+      { kind: "disableExtension" },
+      { state: "completed" },
+      deps,
+    );
+    assert.ok(registrationRow(extSpace), "replayed disableExtension must preserve active extension registration");
+    assert.equal(
+      (getRawDb().prepare("SELECT COUNT(*) AS cnt FROM space_notification WHERE space_uri = ?").get(extSpace) as { cnt: number }).cnt,
+      1,
+    );
+    assert.equal(
+      getRawDb().prepare("SELECT 1 FROM notification_registration_archive WHERE space_uri = ?").get(extSpace),
+      undefined,
+      "skipped replay must write zero archive fence",
+    );
+  }
+
+  // 3. Paused isSpaceActive concurrent re-enable for BOTH starting states:
+  //    (a) heldBefore === null (expectedAbsence: true)
+  {
+    const { deps } = authority();
+    const extSpace = tasksSpaceUri(GROUP, "paused-absent");
+    let releaseArchiveCheck!: () => void;
+    let enteredArchiveCheck!: () => void;
+    const archiveGate = new Promise<void>((r) => { releaseArchiveCheck = r; });
+    const archiveEntered = new Promise<void>((r) => { enteredArchiveCheck = r; });
+
+    const archiveDeps: SweepDeps = {
+      ...deps,
+      isSpaceActive: async () => {
+        enteredArchiveCheck();
+        await archiveGate;
+        return false; // stale snapshot saw inactive
+      },
+    };
+    const archiveTask = afterOperation(
+      actor,
+      { archivesSpaces: () => [extSpace] },
+      { kind: "disableExtension" },
+      { state: "completed" },
+      archiveDeps,
+    );
+    await archiveEntered;
+
+    // Concurrent enableExtension runs & registers extSpace while archive's isSpaceActive is paused!
+    const enableDeps: SweepDeps = { ...deps, isSpaceActive: async () => true };
+    await afterOperation(
+      actor,
+      { createsSpaces: () => [extSpace] },
+      { kind: "enableExtension" },
+      { state: "completed" },
+      enableDeps,
+    );
+    assert.ok(registrationRow(extSpace));
+
+    releaseArchiveCheck();
+    await archiveTask;
+    assert.ok(registrationRow(extSpace), "expectedAbsence fence must abort stale archive after concurrent re-enable");
+    assert.equal(
+      getRawDb().prepare("SELECT 1 FROM notification_registration_archive WHERE space_uri = ?").get(extSpace),
+      undefined,
+      "aborted expectedAbsence purge must write no archive fence",
+    );
+  }
+
+  //    (b) heldBefore !== null + LIVE renewal-claim contention + future failure backoff!
+  {
+    const { deps, clock, notifyCalls } = authority();
+    const extSpace = tasksSpaceUri(GROUP, "paused-present-contended");
+    assert.equal(await registerSpace(session, WORKSPACE, extSpace, deps), true);
+    const origGen = registrationRow(extSpace)!.generation;
+    const origTok = registrationRow(extSpace)!.token;
+
+    // Put row into dormant state with a future failure backoff AND an active live renewal claim held by another worker!
+    getRawDb()
+      .prepare(
+        `UPDATE notification_registration
+         SET dormant_at = ?, renew_at = ?, renew_lease_owner = 'other-owner', renew_lease_until = ?
+         WHERE space_uri = ?`,
+      )
+      .run(clock.now - 1_000, clock.now + IDLE_SAFETY_RENEW_MS, clock.now + RENEWAL_CLAIM_LEASE_MS, extSpace);
+    getRawDb()
+      .prepare("INSERT INTO notification_registration_failure (space_uri, workspace_uri, failures, next_attempt_at, last_error) VALUES (?, ?, 3, ?, 'XRPCError 503')")
+      .run(extSpace, WORKSPACE, clock.now + 120_000);
+
+    let releaseArchiveCheck!: () => void;
+    let enteredArchiveCheck!: () => void;
+    const archiveGate = new Promise<void>((r) => { releaseArchiveCheck = r; });
+    const archiveEntered = new Promise<void>((r) => { enteredArchiveCheck = r; });
+
+    const archiveDeps: SweepDeps = {
+      ...deps,
+      isSpaceActive: async () => {
+        enteredArchiveCheck();
+        await archiveGate;
+        return false;
+      },
+    };
+    const archiveTask = afterOperation(
+      actor,
+      { archivesSpaces: () => [extSpace] },
+      { kind: "disableExtension" },
+      { state: "completed" },
+      archiveDeps,
+    );
+    await archiveEntered;
+
+    // Concurrent enableExtension runs under live lease contention:
+    // MUST unconditionally bump generation + 1, clear dormant_at = NULL, set renew_at = 0, AND reset failure next_attempt_at = 0!
+    notifyCalls.length = 0;
+    const enableDeps: SweepDeps = { ...deps, isSpaceActive: async () => true };
+    await afterOperation(
+      actor,
+      { createsSpaces: () => [extSpace] },
+      { kind: "enableExtension" },
+      { state: "completed" },
+      enableDeps,
+    );
+    assert.equal(notifyCalls.length, 0, "does not call authorizeSpaceSync while another worker holds live lease");
+
+    const afterEnable = registrationRow(extSpace)!;
+    assert.equal(afterEnable.generation, origGen + 1, "generation bumped unconditionally even under lease contention");
+    assert.equal(afterEnable.token, origTok, "webhook token preserved");
+    assert.equal(afterEnable.dormant_at, null, "woken warm unconditionally");
+    assert.equal(afterEnable.renew_at, 0, "marked due immediately");
+    const failRow = getRawDb()
+      .prepare("SELECT next_attempt_at FROM notification_registration_failure WHERE space_uri = ?")
+      .get(extSpace) as { next_attempt_at: number };
+    assert.equal(failRow.next_attempt_at, 0, "inherited failure backoff reset to 0");
+
+    // Delayed archive resumes with old (origTok, origGen) -> generation mismatch aborts purge cleanly!
+    releaseArchiveCheck();
+    await archiveTask;
+    assert.ok(registrationRow(extSpace), "generation bump fenced delayed archive purge");
+
+    // Existing owner releases its lease in finally -> FIRST sweep renews immediately!
+    getRawDb()
+      .prepare("UPDATE notification_registration SET renew_lease_owner = NULL, renew_lease_until = NULL WHERE space_uri = ?")
+      .run(extSpace);
+    const firstSweep = await sweepDueRegistrations(deps);
+    assert.equal(firstSweep?.registered, 1, "renewal completes on the very first sweep after lease release");
+    assert.equal(notifyCalls.length, 1);
+    assert.equal(registrationRow(extSpace)!.dormant_at, null);
+  }
+});
+
+test("Wave 3B: claim & heartbeat races (staging vs sweep, overlapping #registrationExpired resolve & reject, slow heartbeat, and #repoWrite merge during in-flight renewal)", async () => {
+  // 1. Two-worker initial staging vs sweepDueRegistrations: exact authorizeSpaceSync call count === 1
+  {
+    const { deps, notifyCalls } = authority();
+    const ch = channelUri(GROUP, "staging-vs-sweep");
+    let releaseStage!: () => void;
+    let enteredStage!: () => void;
+    const stageGate = new Promise<void>((r) => { releaseStage = r; });
+    const stageEntered = new Promise<void>((r) => { enteredStage = r; });
+    const baseRegister = deps.register;
+    deps.register = async (s, sp, notify) => {
+      enteredStage();
+      await stageGate;
+      return baseRegister(s, sp, notify);
+    };
+    const stageTask = registerSpace(session, WORKSPACE, ch, deps);
+    await stageEntered;
+    const sweepRes = await sweepDueRegistrations(deps);
+    assert.deepEqual(sweepRes, { registered: 0, failed: 0, skipped: [] });
+    releaseStage();
+    assert.equal(await stageTask, true);
+    assert.equal(notifyCalls.length, 1, "exact authorizeSpaceSync call count === 1");
+  }
+
+  // 2. #registrationExpired blocked in deps.grant while sweep renews first:
+  //    BOTH when delayed deps.grant resolves AND when delayed deps.grant rejects ->
+  //    zero duplicate authorizeSpaceSync calls, zero failure rows written, healthy registration preserved!
+  for (const grantResult of ["resolve", "reject"] as const) {
+    getRawDb().prepare("DELETE FROM notification_registration").run();
+    getRawDb().prepare("DELETE FROM notification_registration_failure").run();
+    const { deps, clock, notifyCalls } = authority();
+    const ch = channelUri(GROUP, `exp-vs-sweep-${grantResult}`);
+    assert.equal(await registerSpace(session, WORKSPACE, ch, deps), true);
+    notifyCalls.length = 0;
+
+    let releaseExpGrant!: () => void;
+    let enteredExpGrant!: () => void;
+    const expGrantGate = new Promise<void>((r) => { releaseExpGrant = r; });
+    const expGrantEntered = new Promise<void>((r) => { enteredExpGrant = r; });
+
+    const expDeps: SweepDeps = {
+      ...deps,
+      grant: async () => {
+        enteredExpGrant();
+        await expGrantGate;
+        if (grantResult === "reject") throw new XrpcError(503, "delayed grant failure", "ServiceUnavailable");
+        return session;
+      },
+    };
+
+    clock.now += 15 * 60_000;
+    handleRegistrationExpiredNotice(ch, "3kabcdefghij9", expDeps);
+    await expGrantEntered;
+
+    // Concurrent fast sweep renews the space first!
+    const sweepRes = await sweepDueRegistrations(deps);
+    assert.equal(sweepRes?.registered, 1);
+    assert.equal(notifyCalls.length, 1);
+
+    // Delayed #registrationExpired grant now settles (resolves OR rejects)
+    releaseExpGrant();
+    await flushPendingRenewals();
+
+    assert.equal(notifyCalls.length, 1, `delayed grant ${grantResult} must cause zero duplicate authorizeSpaceSync calls`);
+    assert.deepEqual(registrationProblems(WORKSPACE, clock.now), [], `delayed grant ${grantResult} must write zero failure rows`);
+    assert.ok(registrationRow(ch)!.expires_at > clock.now, "healthy registration preserved");
+  }
+
+  // 3. Slow deps.register exceeding RENEWAL_CLAIM_LEASE_MS: heartbeat extends renew_lease_until so concurrent worker cannot steal claim!
+  {
+    const { deps, clock, notifyCalls } = authority();
+    deps.claimHeartbeatMs = 20;
+    const ch = channelUri(GROUP, "slow-heartbeat");
+    assert.equal(await registerSpace(session, WORKSPACE, ch, deps), true);
+    notifyCalls.length = 0;
+    getRawDb().prepare("UPDATE notification_registration SET renew_at = 0 WHERE space_uri = ?").run(ch);
+
+    let releaseSlow!: () => void;
+    let enteredSlow!: () => void;
+    const slowGate = new Promise<void>((r) => { releaseSlow = r; });
+    const slowEntered = new Promise<void>((r) => { enteredSlow = r; });
+    const baseRegister = deps.register;
+    deps.register = async (s, sp, notify) => {
+      enteredSlow();
+      await slowGate;
+      return baseRegister(s, sp, notify);
+    };
+
+    const slowTask = registerSpace(session, WORKSPACE, ch, deps, { renewalOnly: true });
+    await slowEntered;
+    const initialLease = registrationRow(ch)!.renew_lease_until!;
+    assert.equal(initialLease, clock.now + RENEWAL_CLAIM_LEASE_MS);
+
+    // Advance virtual clock PAST the original 60s lease (75s) and let the heartbeat tick extend renew_lease_until!
+    clock.now += RENEWAL_CLAIM_LEASE_MS + 15_000;
+    await new Promise((r) => setTimeout(r, 60));
+    const extendedLease = registrationRow(ch)!.renew_lease_until!;
+    assert.ok(extendedLease > initialLease && extendedLease > clock.now, "heartbeat must extend renew_lease_until past original 60s expiry");
+
+    // Concurrent sweep at +75s sees the heartbeated lease as still live and cannot steal the claim!
+    assert.deepEqual(await sweepDueRegistrations(deps), { registered: 0, failed: 0, skipped: [] });
+    releaseSlow();
+    assert.equal(await slowTask, true);
+    assert.equal(notifyCalls.length, 1);
+    assert.equal(registrationRow(ch)!.renew_lease_owner, null, "lease released after completion");
+    assert.equal(registrationRow(ch)!.renew_lease_until, null);
+  }
+
+  // 4. Active #repoWrite during in-flight renewal (both warm and dormant safety-net) merges cleanly without livelock!
+  for (const startDormant of [false, true] as const) {
+    getRawDb().prepare("DELETE FROM notification_registration").run();
+    const { deps, clock } = authority();
+    const ch = channelUri(GROUP, `write-merge-${startDormant ? "dormant" : "warm"}`);
+    assert.equal(await registerSpace(session, WORKSPACE, ch, deps), true);
+    const tok = registrationRow(ch)!.token;
+
+    if (startDormant) {
+      // Advance 7 hours so space is dormant and due for 6h safety-net renewal
+      clock.now += 7 * 60 * 60 * 1000;
+      getRawDb()
+        .prepare("UPDATE notification_registration SET dormant_at = ?, renew_at = ? WHERE space_uri = ?")
+        .run(clock.now - IDLE_SAFETY_RENEW_MS, clock.now, ch);
+    } else {
+      clock.now += 8 * 60 * 1000;
+    }
+
+    let releaseRenew!: () => void;
+    let enteredRenew!: () => void;
+    const renewGate = new Promise<void>((r) => { releaseRenew = r; });
+    const renewEntered = new Promise<void>((r) => { enteredRenew = r; });
+    const baseRegister = deps.register;
+    deps.register = async (s, sp, notify) => {
+      enteredRenew();
+      await renewGate;
+      return baseRegister(s, sp, notify);
+    };
+
+    const renewTask = sweepDueRegistrations(deps);
+    await renewEntered;
+
+    // Live #repoWrite webhook arrives while renewal is in flight!
+    recordOperatorWebhookWrite({
+      space: ch,
+      token: tok,
+      repo: GROUP,
+      repoRev: "3kzzzzzzzzzz5",
+      spaceRev: "3kzzzzzzzzzz5",
+      nowMs: clock.now,
+    });
+
+    releaseRenew();
+    const report = await renewTask;
+    assert.equal(report?.registered, 1, "renewal commits cleanly despite concurrent #repoWrite");
+    const merged = registrationRow(ch)!;
+    assert.equal(merged.expires_at, clock.now + TEN_MIN, "committed new expires_at");
+    assert.equal(merged.dormant_at, null, "merged live activity keeps/wakes space warm");
+    assert.equal(merged.renew_at, merged.expires_at - computeRenewWithinMs(TEN_MIN), "warm renew_at scheduled");
+    assert.equal(merged.last_space_rev, "3kzzzzzzzzzz5", "preserved webhook spaceRev");
+    assert.equal(merged.renew_lease_owner, null, "lease released cleanly");
+    assert.equal(merged.renew_lease_until, null, "lease expiry cleared cleanly");
+  }
+});
+
+void advanceSpaceRev;
 void META;
 void MEMBERS;

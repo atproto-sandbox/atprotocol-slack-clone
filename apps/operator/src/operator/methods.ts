@@ -16,7 +16,7 @@ import {
 } from "./journal";
 import { assertCreationAdmissible, createWorkspace, WorkspaceExistsError } from "./kinds/create-workspace";
 import { AdminMutationsPausedError, assertAdminMutationsEnabled } from "./mutations-paused";
-import { advanceSpaceRev, recordSpaceWake, recordWriteNotification } from "./notices";
+import { recordOperatorWebhookWrite } from "./notices";
 import { executeOperatorOperation } from "./operations";
 import {
   handleRegistrationExpiredNotice,
@@ -34,6 +34,7 @@ import {
   type DmCredentialProof,
 } from "./security";
 import {
+  authenticateOperatorSpaceWebhook,
   authenticateSpaceWebhook,
   deriveDmNotifyToken,
   deriveSpaceNotifyToken,
@@ -434,31 +435,53 @@ export const OPERATOR_METHODS: Readonly<Record<string, OperatorMethodDefinition>
           if (target.kind === "dm" || target.kind === "invites") {
             await recordDmWake(target.callerDid, space);
           } else {
-            recordWriteNotification({ space, repo: update.repo, repoRev: update.repoRev });
-            advanceSpaceRev(space, update.spaceRev);
+            recordOperatorWebhookWrite({
+              space,
+              token: notification.token,
+              repo: update.repo,
+              repoRev: update.repoRev,
+              spaceRev: update.spaceRev,
+            });
           }
           return undefined;
         case "repoRemoved":
           if (target.kind === "dm" || target.kind === "invites") {
             await recordDmWake(target.callerDid, space);
           } else {
-            recordSpaceWake(space, update.repo, "");
-            advanceSpaceRev(space, update.spaceRev);
+            recordOperatorWebhookWrite({
+              space,
+              token: notification.token,
+              repo: update.repo,
+              repoRev: "",
+              spaceRev: update.spaceRev,
+            });
           }
           return undefined;
         case "registrationExpired":
           if (target.kind === "dm" || target.kind === "invites") {
             throw new WebhookAuthError("Stateless space notification registration expired.");
           }
-          handleRegistrationExpiredNotice(space, update.spaceRev);
+          handleRegistrationExpiredNotice(space, update.spaceRev, registrationDeps, notification.token);
           return undefined;
-        case "spaceDeleted":
+        case "spaceDeleted": {
           if (target.kind === "dm" || target.kind === "invites") {
             await recordDmWake(target.callerDid, space);
             return undefined;
           }
-          await handleSpaceDeletedNotice(space);
+          const verified = authenticateOperatorSpaceWebhook(space, notification.token);
+          const outcome = await handleSpaceDeletedNotice(space, registrationDeps, {
+            expectedToken: verified.token,
+            expectedGeneration: verified.generation,
+          });
+          if (outcome === "unavailable") {
+            throw new MethodError(
+              503,
+              "ServiceUnavailable",
+              "Space deletion could not be confirmed due to a transient authority error.",
+            );
+          }
           return undefined;
+        }
       }
     },
   },

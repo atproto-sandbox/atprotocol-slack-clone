@@ -57,6 +57,15 @@ export interface SlackDb {
     renew_at: number;
     last_space_rev: string | null;
     generation: number;
+    last_activity_at: number;
+    dormant_at: number | null;
+    ttl_ms: number;
+    renew_lease_owner: string | null;
+    renew_lease_until: number | null;
+  };
+  notification_registration_archive: {
+    seq: number;
+    space_uri: string;
   };
   notification_registration_failure: { space_uri: string; workspace_uri: string; failures: number; next_attempt_at: number; last_error: string };
   space_notification: { id: number; space_uri: string; space_type: string; type_seq: number; repo_did: string; rev: string; notified_at: number };
@@ -210,7 +219,16 @@ export function getDb(): Kysely<SlackDb> {
       renew_at INTEGER NOT NULL DEFAULT 0,
       last_space_rev TEXT,
       generation INTEGER NOT NULL DEFAULT 1,
+      last_activity_at INTEGER NOT NULL DEFAULT 0,
+      dormant_at INTEGER,
+      ttl_ms INTEGER NOT NULL DEFAULT 600000,
+      renew_lease_owner TEXT,
+      renew_lease_until INTEGER,
       PRIMARY KEY (service_ref, space_uri)
+    );
+    CREATE TABLE IF NOT EXISTS notification_registration_archive (
+      seq INTEGER PRIMARY KEY AUTOINCREMENT,
+      space_uri TEXT NOT NULL UNIQUE
     );
     CREATE TABLE IF NOT EXISTS notification_registration_failure (
       space_uri TEXT PRIMARY KEY,
@@ -240,6 +258,25 @@ export function getDb(): Kysely<SlackDb> {
     if (!registrationColumns.some(({ name }) => name === "generation")) {
       rawDatabase.exec("ALTER TABLE notification_registration ADD COLUMN generation INTEGER NOT NULL DEFAULT 1");
     }
+    if (!registrationColumns.some(({ name }) => name === "last_activity_at")) {
+      rawDatabase.exec("ALTER TABLE notification_registration ADD COLUMN last_activity_at INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!registrationColumns.some(({ name }) => name === "dormant_at")) {
+      rawDatabase.exec("ALTER TABLE notification_registration ADD COLUMN dormant_at INTEGER");
+    }
+    if (!registrationColumns.some(({ name }) => name === "ttl_ms")) {
+      rawDatabase.exec("ALTER TABLE notification_registration ADD COLUMN ttl_ms INTEGER NOT NULL DEFAULT 600000");
+    }
+    if (!registrationColumns.some(({ name }) => name === "renew_lease_owner")) {
+      rawDatabase.exec("ALTER TABLE notification_registration ADD COLUMN renew_lease_owner TEXT");
+    }
+    if (!registrationColumns.some(({ name }) => name === "renew_lease_until")) {
+      rawDatabase.exec("ALTER TABLE notification_registration ADD COLUMN renew_lease_until INTEGER");
+    }
+    // Single deterministic upgrade backfill for pre-hybrid valid rows using local Date.now() (never authority expires_at).
+    rawDatabase
+      .prepare("UPDATE notification_registration SET last_activity_at = ? WHERE last_activity_at = 0 AND token != '' AND expires_at > 0")
+      .run(Date.now());
     // Legacy registerNotify-era rows have no inline webhook token (and could have ~24h expires_at); reset so startup renews immediately.
     rawDatabase.exec("UPDATE notification_registration SET expires_at = 0, renew_at = 0 WHERE token = ''");
     // Purge any historical pre-R12 DM rows left in notice and floor tables on upgraded databases.

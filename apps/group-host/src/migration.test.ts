@@ -4429,3 +4429,326 @@ test("R15 migration capability rejects legacy #opensocial_group peers and valida
     await plc.close();
   }
 });
+
+test("Wave 3A migration fencing: cutover drain scopes to default profile, abort preserves reliable notices, and finalize-migrated-source fences held 503 reliable POSTs", async () => {
+  const plc = await startMockPlcServer();
+  const pds = await startMockPersonalPds(plc);
+
+  let releaseDefaultPost!: () => void;
+  let enteredDefaultPost!: () => void;
+  const defaultPostHold = new Promise<void>((r) => {
+    releaseDefaultPost = r;
+  });
+  const defaultPostEntered = new Promise<void>((r) => {
+    enteredDefaultPost = r;
+  });
+
+  let releaseReliablePost!: () => void;
+  let enteredReliablePost!: () => void;
+  const reliablePostHold = new Promise<void>((r) => {
+    releaseReliablePost = r;
+  });
+  const reliablePostEntered = new Promise<void>((r) => {
+    enteredReliablePost = r;
+  });
+
+  let holdDefault = false;
+  let holdReliableWith503 = false;
+  const deliveredReliable: Array<Record<string, unknown>> = [];
+
+  const ghA = await startTestGroupHost({
+    plc,
+    handleDomain: "w3a-src.groups.localhost",
+    overrides: {
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("http://syncer-mig.test/")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          const updateType = (body.update as { $type?: string } | undefined)?.$type;
+          if (holdDefault && updateType === "com.atproto.space.notifySpaceUpdate#repoWrite") {
+            holdDefault = false;
+            enteredDefaultPost();
+            await defaultPostHold;
+            return new Response(null, { status: 200 });
+          }
+          if (holdReliableWith503 && updateType === "com.atproto.space.notifySpaceUpdate#registrationExpired") {
+            holdReliableWith503 = false;
+            enteredReliablePost();
+            await reliablePostHold;
+            return new Response("down", { status: 503 });
+          }
+          if (updateType === "com.atproto.space.notifySpaceUpdate#registrationExpired") {
+            deliveredReliable.push(body);
+          }
+          return new Response(null, { status: 200 });
+        }
+        return fetch(input, init);
+      },
+    },
+  });
+  const ghB = await startTestGroupHost({ plc, handleDomain: "w3a-dst.groups.localhost" });
+
+  try {
+    const alice = await pds.registerUser("alice-w3a-mig.test");
+    const adminScopeStr = groupAdminScopes().join(" ");
+
+    const stageAndPrepGroup = async (handlePrefix: string, opId: string) => {
+      const flowA = await createSteppedUpGroupFlow({
+        groupHost: ghA,
+        pds,
+        user: alice,
+        scope: adminScopeStr,
+        prompt: "create",
+        createParams: {
+          displayName: `W3A Mig ${handlePrefix}`,
+          handle: `${handlePrefix}.w3a-src.groups.localhost`,
+          joinPolicy: "open",
+          publicMeta: true,
+        },
+      });
+      const dpopA = flowA.dpop;
+      const tokA = flowA.tokenResponse!.access_token;
+      const groupDid = flowA.tokenResponse!.sub;
+
+      const prepRes = await dpopA.fetchWithDpop(`${ghA.url}/group-admin/prepare-migration`, {
+        method: "POST",
+        accessToken: tokA,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ group: groupDid, operationId: opId, targetEndpoint: ghB.url }),
+      });
+      assert.equal(prepRes.status, 200);
+      const prepBody = (await prepRes.json()) as { migrationTicket: string; targetServiceDid: string };
+
+      const groupSigKeyA = await ghA.repoStore.getGroupSigningKey(groupDid);
+      const createJwt = await createServiceJwt({
+        iss: groupDid,
+        aud: prepBody.targetServiceDid,
+        lxm: "com.atproto.server.createAccount",
+        keypair: groupSigKeyA,
+      });
+      const stageRes = await fetch(`${ghB.url}/xrpc/com.atproto.server.createAccount`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${createJwt}`,
+          "x-group-migration-ticket": prepBody.migrationTicket,
+        },
+        body: JSON.stringify({ did: groupDid, handle: `${handlePrefix}.w3a-dst.groups.localhost` }),
+      });
+      assert.equal(stageRes.status, 200);
+      const stageToks = (await stageRes.json()) as { accessJwt: string };
+
+      for (const spUri of [
+        `at:space/${groupDid}/org.atgrp.meta/self`,
+        `at:space/${groupDid}/org.atgrp.members/self`,
+      ]) {
+        const metaStar = new Uint8Array(
+          await (
+            await dpopA.fetchWithDpop(
+              `${ghA.url}/xrpc/com.atproto.space.exportSpaceMeta?space=${encodeURIComponent(spUri)}`,
+              { method: "GET", accessToken: tokA },
+            )
+          ).arrayBuffer(),
+        );
+        await fetch(`${ghB.url}/xrpc/com.atproto.space.importSpaceMeta?space=${encodeURIComponent(spUri)}`, {
+          method: "POST",
+          headers: { "content-type": "application/vnd.dasl.star", authorization: `Bearer ${stageToks.accessJwt}` },
+          body: metaStar,
+        });
+        const repoRes = await dpopA.fetchWithDpop(
+          `${ghA.url}/xrpc/com.atproto.space.getRepo?space=${encodeURIComponent(spUri)}&repo=${encodeURIComponent(groupDid)}`,
+          { method: "GET", accessToken: tokA },
+        );
+        if (repoRes.status === 200) {
+          const repoStar = new Uint8Array(await repoRes.arrayBuffer());
+          await fetch(`${ghB.url}/xrpc/com.atproto.space.importRepo`, {
+            method: "POST",
+            headers: { "content-type": "application/vnd.dasl.star", authorization: `Bearer ${stageToks.accessJwt}` },
+            body: repoStar,
+          });
+        }
+      }
+      const carBytes = new Uint8Array(
+        await (await fetch(`${ghA.url}/xrpc/com.atproto.sync.getRepo?did=${encodeURIComponent(groupDid)}`)).arrayBuffer(),
+      );
+      await fetch(`${ghB.url}/xrpc/com.atproto.repo.importRepo`, {
+        method: "POST",
+        headers: { "content-type": "application/vnd.ipld.car", authorization: `Bearer ${stageToks.accessJwt}` },
+        body: carBytes,
+      });
+      const rec = (await (
+        await fetch(`${ghB.url}/xrpc/com.atproto.identity.getRecommendedDidCredentials`, {
+          headers: { authorization: `Bearer ${stageToks.accessJwt}` },
+        })
+      ).json()) as {
+        rotationKeys: string[];
+        alsoKnownAs: string[];
+        verificationMethods: Record<string, string>;
+        services: Record<string, { type: string; endpoint: string }>;
+      };
+
+      await dpopA.fetchWithDpop(`${ghA.url}/xrpc/com.atproto.identity.requestPlcOperationSignature`, {
+        method: "POST",
+        accessToken: tokA,
+      });
+      const claim = (await (
+        await dpopA.fetchWithDpop(`${ghA.url}/group-admin/claim-action-token`, {
+          method: "POST",
+          accessToken: tokA,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ group: groupDid, purpose: "plc_operation" }),
+        })
+      ).json()) as { token: string };
+
+      return { groupDid, dpopA, tokA, stageToks, rec, plcToken: claim.token };
+    };
+
+    // -------------------------------------------------------------------------
+    // Case 1 & 2: Source cutover with reliable notice in backoff + default notice
+    // actively leased -> 409 OutboxDrainIncomplete; once default settles,
+    // signPlcOperation succeeds preserving reliable notice intact; abort before
+    // PLC submission preserves reliable notice & delivers it on retry!
+    // -------------------------------------------------------------------------
+    const g1 = await stageAndPrepGroup("case1", "op-w3a-c1");
+    const meta1 = `at:space/${g1.groupDid}/org.atgrp.meta/self`;
+    const now1 = Date.now();
+    ghA.db.prepare(
+      `INSERT INTO notify_registration (space_uri, group_did, endpoint, token, expires_at, lapsed_notified, updated_at, reg_nonce)
+       VALUES (?, ?, 'http://syncer-mig.test', 'tok-rel-1', ?, 1, ?, 'nonce-rel-1')`,
+    ).run(meta1, g1.groupDid, now1 - 10_000, now1 - 60_000);
+    ghA.db.prepare(
+      `INSERT INTO outbox_notice (id, kind, group_did, endpoint, token, space_uri, payload_json, next_attempt_at, expires_at, status, created_at, retry_profile, row_version, reg_nonce)
+       VALUES ('ob-mig-rel-1', 'syncer_update', ?, 'http://syncer-mig.test', 'tok-rel-1', ?, ?, ?, ?, 'pending', ?, 'syncer_reliable', 1, 'nonce-rel-1'),
+              ('ob-mig-def-1', 'syncer_update', ?, 'http://syncer-mig.test', 'tok-def-1', ?, ?, ?, ?, 'pending', ?, 'default', 1, NULL)`,
+    ).run(
+      g1.groupDid, meta1,
+      JSON.stringify({ space: meta1, token: "tok-rel-1", update: { $type: "com.atproto.space.notifySpaceUpdate#registrationExpired", spaceRev: "3jzfcijpj2z2a" } }),
+      now1 + 3_600_000, now1 + 72 * 3_600_000, now1,
+      g1.groupDid, meta1,
+      JSON.stringify({ space: meta1, token: "tok-def-1", update: { $type: "com.atproto.space.notifySpaceUpdate#repoWrite", repo: g1.groupDid, repoRev: "3jzfcijpj2z2b", spaceRev: "3jzfcijpj2z2b" } }),
+      now1 - 1_000, now1 + 60_000, now1,
+    );
+
+    // Hold the default notice actively leased in flight
+    holdDefault = true;
+    const defBgFlush = ghA.repoStore.flushOutboxNotices({ groupDid: g1.groupDid, retryProfile: "default" });
+    await defaultPostEntered;
+
+    // signPlcOperation MUST fail with 409 OutboxDrainIncomplete while default notice is actively leased!
+    const blockedSignRes = await g1.dpopA.fetchWithDpop(`${ghA.url}/xrpc/com.atproto.identity.signPlcOperation`, {
+      method: "POST",
+      accessToken: g1.tokA,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: g1.plcToken, ...g1.rec }),
+    });
+    assert.equal(blockedSignRes.status, 409);
+    assert.equal(((await blockedSignRes.json()) as { error: string }).error, "OutboxDrainIncomplete");
+
+    // Release default notice; signPlcOperation now succeeds while leaving reliable notice intact!
+    releaseDefaultPost();
+    await defBgFlush;
+    const okSignRes = await g1.dpopA.fetchWithDpop(`${ghA.url}/xrpc/com.atproto.identity.signPlcOperation`, {
+      method: "POST",
+      accessToken: g1.tokA,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: g1.plcToken, ...g1.rec }),
+    });
+    assert.equal(okSignRes.status, 200);
+
+    const relAfterSign = ghA.db
+      .prepare("SELECT status FROM outbox_notice WHERE id = 'ob-mig-rel-1'")
+      .get() as { status: string };
+    assert.equal(relAfterSign.status, "pending", "reliable notice must NOT be abandoned at signPlcOperation before PLC handoff");
+
+    // Abort migration (before PLC submission) -> reliable notice remains intact and delivers cleanly on flush!
+    const abortRes = await g1.dpopA.fetchWithDpop(`${ghA.url}/group-admin/abort-migration`, {
+      method: "POST",
+      accessToken: g1.tokA,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ group: g1.groupDid, operationId: "op-w3a-c1" }),
+    });
+    assert.equal(abortRes.status, 200);
+    deliveredReliable.length = 0;
+    await ghA.repoStore.flushOutboxNotices({ groupDid: g1.groupDid, now: () => now1 + 3_600_000 + 1_000 });
+    assert.equal(deliveredReliable.length, 1, "reliable notice must deliver after pre-PLC migration abort");
+    assert.equal(
+      (ghA.db.prepare("SELECT status FROM outbox_notice WHERE id = 'ob-mig-rel-1'").get() as { status: string }).status,
+      "delivered",
+    );
+
+    // -------------------------------------------------------------------------
+    // Case 3: Held reliable POST returning 503 AFTER finalize-migrated-source
+    // cannot re-enqueue or send any further retry (status === 'abandoned')!
+    // -------------------------------------------------------------------------
+    const g2 = await stageAndPrepGroup("case2", "op-w3a-c2");
+    const meta2 = `at:space/${g2.groupDid}/org.atgrp.meta/self`;
+    const now2 = Date.now();
+    ghA.db.prepare(
+      `INSERT INTO notify_registration (space_uri, group_did, endpoint, token, expires_at, lapsed_notified, updated_at, reg_nonce)
+       VALUES (?, ?, 'http://syncer-mig.test', 'tok-rel-2', ?, 1, ?, 'nonce-rel-2')`,
+    ).run(meta2, g2.groupDid, now2 - 10_000, now2 - 60_000);
+    ghA.db.prepare(
+      `INSERT INTO outbox_notice (id, kind, group_did, endpoint, token, space_uri, payload_json, next_attempt_at, expires_at, status, created_at, retry_profile, row_version, reg_nonce)
+       VALUES ('ob-mig-rel-2', 'syncer_update', ?, 'http://syncer-mig.test', 'tok-rel-2', ?, ?, ?, ?, 'pending', ?, 'syncer_reliable', 1, 'nonce-rel-2')`,
+    ).run(
+      g2.groupDid, meta2,
+      JSON.stringify({ space: meta2, token: "tok-rel-2", update: { $type: "com.atproto.space.notifySpaceUpdate#registrationExpired", spaceRev: "3jzfcijpj2z2a" } }),
+      now2 - 1_000, now2 + 72 * 3_600_000, now2,
+    );
+
+    // Sign PLC op, submit PLC cutover to ghB, start a held reliable POST on ghA, then call finalize-migrated-source!
+    const sign2Res = await g2.dpopA.fetchWithDpop(`${ghA.url}/xrpc/com.atproto.identity.signPlcOperation`, {
+      method: "POST",
+      accessToken: g2.tokA,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ token: g2.plcToken, ...g2.rec }),
+    });
+    assert.equal(sign2Res.status, 200);
+    const { operation: signedOp2 } = (await sign2Res.json()) as { operation: Record<string, unknown> };
+    const sub2Res = await fetch(`${ghB.url}/xrpc/com.atproto.identity.submitPlcOperation`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${g2.stageToks.accessJwt}` },
+      body: JSON.stringify({ operation: signedOp2 }),
+    });
+    assert.equal(sub2Res.status, 200);
+
+    // Start flushing ob-mig-rel-2 so it is actively leased & in-flight when finalize-migrated-source runs
+    holdReliableWith503 = true;
+    const relBgFlush = ghA.repoStore.flushOutboxNotices({ groupDid: g2.groupDid, now: () => now2 + 500 });
+    await reliablePostEntered;
+
+    const groupSigKeyB = await ghB.repoStore.getGroupSigningKey(g2.groupDid);
+    const finJwt = await createServiceJwt({
+      iss: g2.groupDid,
+      aud: ghA.config.serviceDid,
+      lxm: "com.atproto.server.deactivateAccount",
+      keypair: groupSigKeyB,
+    });
+    const finRes = await fetch(`${ghA.url}/group-admin/finalize-migrated-source`, {
+      method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${finJwt}` },
+      body: JSON.stringify({ group: g2.groupDid }),
+    });
+    assert.equal(finRes.status, 200);
+
+    // Now release the held reliable POST to return 503 -> row_version + lease_owner fence MUST prevent re-queue!
+    releaseReliablePost();
+    await relBgFlush;
+    const afterFinRow = ghA.db
+      .prepare("SELECT status, lease_owner, lease_until FROM outbox_notice WHERE id = 'ob-mig-rel-2'")
+      .get() as { status: string; lease_owner: string | null; lease_until: number | null };
+    assert.equal(afterFinRow.status, "abandoned", "held 503 reliable POST after finalize-migrated-source must stay abandoned");
+    assert.equal(afterFinRow.lease_owner, null);
+    assert.equal(afterFinRow.lease_until, null);
+
+    // Subsequent global flush sends 0 retries
+    deliveredReliable.length = 0;
+    await ghA.repoStore.flushOutboxNotices({ now: () => now2 + 12 * 3_600_000 });
+    assert.equal(deliveredReliable.length, 0);
+  } finally {
+    await ghA.close();
+    await ghB.close();
+    await pds.close();
+    await plc.close();
+  }
+});

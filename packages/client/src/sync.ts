@@ -2,12 +2,11 @@ import { KemKeyError } from "@flock/protocol/atproto/kem-key";
 import {
   assertBoundedRecordPage,
   fetchRepoOpsPages as fetchBoundedRepoOpsPages,
+  isWriterCursorStale,
   listBoundedRecords,
   listBoundedWriters,
   listWritersSince,
   RepoOpsPageError,
-  tidTimestampMs,
-  WRITER_CURSOR_MAX_AGE_MS,
 } from "@flock/protocol/atproto/record-pages";
 import {
   classifyRepoFailure,
@@ -265,7 +264,6 @@ const MAX_REPO_OP_REV_LENGTH = 64;
 const MAX_REPO_OP_COLLECTION_LENGTH = 317;
 const MAX_REPO_OP_RKEY_LENGTH = 512;
 const MAX_REPO_OP_CID_LENGTH = 256;
-const MIN_PLAUSIBLE_TID_EPOCH_MS = 1_577_836_800_000;
 
 type RepoFollowAttempt = {
   uri: string;
@@ -446,7 +444,11 @@ export class SyncCore {
     // that an account the authority still does not list (say, reduced to read-only) is out of view like anyone else (D14).
     const ownPending = state.ownWriteAt !== undefined && state.ownWriteAt !== null && now - state.ownWriteAt >= 0 && now - state.ownWriteAt < intervalMs;
     const sinceListing = state.writersListedAt === null ? Number.POSITIVE_INFINITY : now - state.writersListedAt;
-    const cursorStale = isStoredWriterCursorStale(state.spaceRev, state.writersListedAt, now);
+    const cursorStale = isWriterCursorStale({
+      since: state.spaceRev,
+      sinceListedAt: state.writersListedAt,
+      now,
+    });
     let reported: Array<{ did: string; repoRev: string }>;
     let fullScan = false;
     let cursorReset = cursorStale;
@@ -3037,21 +3039,6 @@ function decodeCommitResponse(raw: unknown, expectedSpace: string, expectedRepo:
   const data = decodeBytes(candidate.data);
   if (!data || data.length !== COMMIT_DIGEST_BYTES) return null;
   return { ver: candidate.ver, repo: candidate.repo, space: candidate.space, rev: candidate.rev, data } as SpaceCommit;
-}
-
-function isStoredWriterCursorStale(spaceRev: string | null, writersListedAt: number | null, now: number): boolean {
-  if (writersListedAt !== null) {
-    const age = now - writersListedAt;
-    if (age < 0 || age >= WRITER_CURSOR_MAX_AGE_MS) return true;
-  }
-  if (spaceRev === null) return false;
-  const tidMs = tidTimestampMs(spaceRev);
-  if (tidMs === null) return true;
-  if (tidMs >= MIN_PLAUSIBLE_TID_EPOCH_MS) {
-    const age = now - tidMs;
-    if (age < 0 || age >= WRITER_CURSOR_MAX_AGE_MS) return true;
-  }
-  return false;
 }
 
 function decodeBytes(raw: unknown): Uint8Array | null {
