@@ -164,10 +164,30 @@ function verifyStatelessNotifyToken(params: {
   return callerDid;
 }
 
-function constantTimeStringEqual(left: string, right: string): boolean {
+export function constantTimeStringEqual(left: string, right: string): boolean {
   const leftDigest = createHash("sha256").update(left, "utf8").digest();
   const rightDigest = createHash("sha256").update(right, "utf8").digest();
   return timingSafeEqual(leftDigest, rightDigest) && left.length === right.length;
+}
+
+/** Authenticates an operator-managed space webhook and returns its current `(token, generation)` snapshot. */
+export function authenticateOperatorSpaceWebhook(space: string, token: string): { token: string; generation: number } {
+  if (typeof space !== "string" || !parseSpaceUri(space)) {
+    throw new WebhookAuthError();
+  }
+  if (typeof token !== "string" || token.length === 0 || token.length > MAX_TOKEN_LENGTH) {
+    throw new WebhookAuthError();
+  }
+  if (token.startsWith(`${DM_TOKEN_VERSION}.`) || token.startsWith(`${INVITE_TOKEN_VERSION}.`)) {
+    throw new WebhookAuthError();
+  }
+  const row = getRawDb()
+    .prepare("SELECT token, generation FROM notification_registration WHERE service_ref = ? AND space_uri = ?")
+    .get(getConfig().operatorServiceRef, space) as { token: string; generation: number } | undefined;
+  if (!row || row.token.length === 0 || !constantTimeStringEqual(token, row.token)) {
+    throw new WebhookAuthError();
+  }
+  return { token: row.token, generation: row.generation };
 }
 
 /**

@@ -291,10 +291,41 @@ export type SpaceWriteInputOp =
   | { action: "update"; collection: string; rkey: string; value: Record<string, unknown>; swapRecord?: string | null; validate?: boolean }
   | { action: "delete"; collection: string; rkey: string; swapRecord?: string | null };
 
+export const SYNCER_BEST_EFFORT_RETRY_WINDOW_MS = 60_000;
+export const SYNCER_RELIABLE_RETRY_WINDOW_MS = 72 * 60 * 60 * 1000;
+/** Upstream `@atproto/pds` `SYNCER_NOTICE_RETRY_DELAYS` schedule (50–100% jitter, repeating the 12h tail). */
+export const SYNCER_NOTICE_RETRY_DELAYS_MS: readonly number[] = [
+  60_000,
+  10 * 60_000,
+  60 * 60_000,
+  6 * 60 * 60_000,
+  12 * 60 * 60_000,
+];
+
+export type OutboxRetryProfile = "default" | "syncer_reliable";
+
+const SYNCER_UPDATE_REGISTRATION_EXPIRED = "com.atproto.space.notifySpaceUpdate#registrationExpired";
+const SYNCER_UPDATE_SPACE_DELETED = "com.atproto.space.notifySpaceUpdate#spaceDeleted";
+
+function extractSyncerUpdateType(payloadJson: string): string | null {
+  try {
+    const parsed = JSON.parse(payloadJson) as { update?: { $type?: unknown } };
+    return typeof parsed?.update?.$type === "string" ? parsed.update.$type : null;
+  } catch {
+    return null;
+  }
+}
+
+function isRetryableHttpStatus(status: number): boolean {
+  return status === 408 || status === 425 || status === 429 || status >= 500;
+}
+
 export class GroupRepoStore {
   private readonly writePoints = new Map<string, { windowStartMs: number; points: number }>();
   private readonly noticeFetcher: SafeFetch;
   private readonly jwksMetadataFetcher: SafeFetch;
+  /** Random source for 50–100% reliable-notice retry jitter (injectable in tests). */
+  jitterRandom: () => number = Math.random;
 
   constructor(
     readonly db: GroupHostDb,
@@ -1238,6 +1269,17 @@ export class GroupRepoStore {
     return nextRev;
   }
 
+  private isSpaceDeletedOwedSync(groupDid: string, spaceUri: string): boolean {
+    const delJournal = this.db
+      .prepare("SELECT 1 AS ok FROM group_deletion_journal WHERE group_did = ?")
+      .get(groupDid);
+    if (delJournal) return true;
+    const spRow = this.db
+      .prepare("SELECT deleted_at FROM group_space WHERE space_uri = ? AND group_did = ?")
+      .get(spaceUri, groupDid) as { deleted_at: number | null } | undefined;
+    return !spRow || spRow.deleted_at !== null;
+  }
+
   enqueueSyncerSpaceUpdateSync(params: {
     groupDid: string;
     spaceUri: string;
@@ -1251,28 +1293,76 @@ export class GroupRepoStore {
       (typeof params.update.spaceRev === "string" ? params.update.spaceRev : spRow?.space_rev) ?? nextMonotonicTid();
 
     const regs = this.db
-      .prepare("SELECT endpoint, token, expires_at, lapsed_notified FROM notify_registration WHERE space_uri = ?")
+      .prepare("SELECT endpoint, token, expires_at, lapsed_notified, reg_nonce FROM notify_registration WHERE space_uri = ?")
       .all(params.spaceUri) as Array<{
       endpoint: string;
       token: string;
       expires_at: number;
       lapsed_notified: number;
+      reg_nonce: string;
     }>;
 
     const isSpaceDeleted =
-      params.update.$type === "com.atproto.space.notifySpaceUpdate#spaceDeleted" ||
+      params.update.$type === SYNCER_UPDATE_SPACE_DELETED ||
       params.update.$type === "com.atproto.space.defs#spaceDeleted";
     const normalizedUpdate = isSpaceDeleted
-      ? { $type: "com.atproto.space.notifySpaceUpdate#spaceDeleted" }
+      ? { $type: SYNCER_UPDATE_SPACE_DELETED }
       : params.update;
+
+    const selectExistingOutbox = this.db.prepare(
+      "SELECT status, payload_json, reg_nonce FROM outbox_notice WHERE coalesce_key = ?",
+    );
+    const spaceDeletedOwed = !isSpaceDeleted && this.isSpaceDeletedOwedSync(params.groupDid, params.spaceUri);
 
     for (const reg of regs) {
       const coalesceKey = `syncer\u0000${params.spaceUri}\u0000${reg.endpoint}\u0000${reg.token}`;
-      if (!isSpaceDeleted && reg.expires_at <= params.nowMs) {
-        if (reg.lapsed_notified === 0) {
-          this.db
-            .prepare("UPDATE notify_registration SET lapsed_notified = 1 WHERE space_uri = ? AND endpoint = ? AND token = ?")
-            .run(params.spaceUri, reg.endpoint, reg.token);
+      if (isSpaceDeleted) {
+        // `#spaceDeleted` always replaces any pending/leased notice (writes, removals, or `#registrationExpired`).
+        this.upsertOutboxNoticeSync({
+          kind: "syncer_update",
+          groupDid: params.groupDid,
+          coalesceKey,
+          endpoint: reg.endpoint,
+          token: reg.token,
+          spaceUri: params.spaceUri,
+          payload: {
+            space: params.spaceUri,
+            token: reg.token,
+            update: normalizedUpdate,
+          },
+          retryProfile: "syncer_reliable",
+          regNonce: null,
+          nowMs: params.nowMs,
+          expiresAt: params.nowMs + SYNCER_RELIABLE_RETRY_WINDOW_MS,
+        });
+        continue;
+      }
+
+      const existing = selectExistingOutbox.get(coalesceKey) as
+        | { status: string; payload_json: string; reg_nonce: string | null }
+        | undefined;
+      const existingActive = existing !== undefined && (existing.status === "pending" || existing.status === "leased");
+      const existingType = existingActive ? extractSyncerUpdateType(existing.payload_json) : null;
+
+      // An owed pending/leased `#spaceDeleted` takes precedence over both `#registrationExpired` and writes.
+      // Conversely, if archive import cleared `deleted_at` (`spaceDeletedOwed === false`), the stale `#spaceDeleted` is replaced.
+      if (existingType === SYNCER_UPDATE_SPACE_DELETED && spaceDeletedOwed) {
+        continue;
+      }
+
+      if (reg.expires_at <= params.nowMs) {
+        if (existingType === SYNCER_UPDATE_REGISTRATION_EXPIRED && existing!.reg_nonce === reg.reg_nonce) {
+          // Still owed for this exact lapse: preserve its retry state & ensure latched.
+          if (reg.lapsed_notified === 0) {
+            this.db
+              .prepare("UPDATE notify_registration SET lapsed_notified = 1 WHERE space_uri = ? AND endpoint = ? AND token = ?")
+              .run(params.spaceUri, reg.endpoint, reg.token);
+          }
+          continue;
+        }
+        const hasObsoletePendingExpiry =
+          existingType === SYNCER_UPDATE_REGISTRATION_EXPIRED && existing!.reg_nonce !== reg.reg_nonce;
+        if (reg.lapsed_notified === 0 || hasObsoletePendingExpiry) {
           this.upsertOutboxNoticeSync({
             kind: "syncer_update",
             groupDid: params.groupDid,
@@ -1284,13 +1374,18 @@ export class GroupRepoStore {
               space: params.spaceUri,
               token: reg.token,
               update: {
-                $type: "com.atproto.space.notifySpaceUpdate#registrationExpired",
+                $type: SYNCER_UPDATE_REGISTRATION_EXPIRED,
                 spaceRev: currentSpaceRev,
               },
             },
+            retryProfile: "syncer_reliable",
+            regNonce: reg.reg_nonce || null,
             nowMs: params.nowMs,
-            expiresAt: params.nowMs + 60_000,
+            expiresAt: params.nowMs + SYNCER_RELIABLE_RETRY_WINDOW_MS,
           });
+          this.db
+            .prepare("UPDATE notify_registration SET lapsed_notified = 1 WHERE space_uri = ? AND endpoint = ? AND token = ?")
+            .run(params.spaceUri, reg.endpoint, reg.token);
         }
         continue;
       }
@@ -1307,8 +1402,10 @@ export class GroupRepoStore {
           token: reg.token,
           update: normalizedUpdate,
         },
+        retryProfile: "default",
+        regNonce: reg.reg_nonce || null,
         nowMs: params.nowMs,
-        expiresAt: params.nowMs + 60_000,
+        expiresAt: params.nowMs + SYNCER_BEST_EFFORT_RETRY_WINDOW_MS,
       });
     }
   }
@@ -1323,18 +1420,23 @@ export class GroupRepoStore {
     writerDid?: string | null;
     payload: Record<string, unknown>;
     maxAttempts?: number;
+    retryProfile?: OutboxRetryProfile;
+    regNonce?: string | null;
     nowMs: number;
     expiresAt: number;
   }): void {
     const id = randomUUID();
     const maxAttempts = params.maxAttempts ?? 5;
+    const retryProfile: OutboxRetryProfile = params.retryProfile ?? "default";
+    const regNonce = params.regNonce ?? null;
     if (params.coalesceKey) {
       this.db
         .prepare(
           `INSERT INTO outbox_notice (
              id, kind, group_did, coalesce_key, endpoint, token, space_uri, writer_did,
-             payload_json, status, attempts, max_attempts, lease_until, next_attempt_at, expires_at, last_error, created_at
-           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?, NULL, ?)
+             payload_json, status, attempts, max_attempts, retry_profile, row_version,
+             lease_until, lease_owner, reg_nonce, next_attempt_at, expires_at, last_error, created_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 1, NULL, NULL, ?, ?, ?, NULL, ?)
            ON CONFLICT(coalesce_key) DO UPDATE SET
              endpoint = excluded.endpoint,
              token = excluded.token,
@@ -1342,7 +1444,11 @@ export class GroupRepoStore {
              status = 'pending',
              attempts = 0,
              max_attempts = excluded.max_attempts,
+             retry_profile = excluded.retry_profile,
+             row_version = outbox_notice.row_version + 1,
              lease_until = NULL,
+             lease_owner = NULL,
+             reg_nonce = excluded.reg_nonce,
              next_attempt_at = excluded.next_attempt_at,
              expires_at = excluded.expires_at,
              last_error = NULL,
@@ -1359,6 +1465,8 @@ export class GroupRepoStore {
           params.writerDid ?? null,
           JSON.stringify(params.payload),
           maxAttempts,
+          retryProfile,
+          regNonce,
           params.nowMs,
           params.expiresAt,
           params.nowMs,
@@ -1368,8 +1476,9 @@ export class GroupRepoStore {
         .prepare(
           `INSERT INTO outbox_notice (
              id, kind, group_did, coalesce_key, endpoint, token, space_uri, writer_did,
-             payload_json, status, attempts, max_attempts, lease_until, next_attempt_at, expires_at, last_error, created_at
-           ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'pending', 0, ?, NULL, ?, ?, NULL, ?)`,
+             payload_json, status, attempts, max_attempts, retry_profile, row_version,
+             lease_until, lease_owner, reg_nonce, next_attempt_at, expires_at, last_error, created_at
+           ) VALUES (?, ?, ?, NULL, ?, ?, ?, ?, ?, 'pending', 0, ?, ?, 1, NULL, NULL, ?, ?, ?, NULL, ?)`,
         )
         .run(
           id,
@@ -1381,6 +1490,8 @@ export class GroupRepoStore {
           params.writerDid ?? null,
           JSON.stringify(params.payload),
           maxAttempts,
+          retryProfile,
+          regNonce,
           params.nowMs,
           params.expiresAt,
           params.nowMs,
@@ -3586,10 +3697,10 @@ export class GroupRepoStore {
       if (params.notify) {
         this.db
           .prepare(
-            `INSERT INTO notify_registration (space_uri, group_did, endpoint, token, expires_at, lapsed_notified, updated_at)
-             VALUES (?, ?, ?, ?, ?, 0, ?)
+            `INSERT INTO notify_registration (space_uri, group_did, endpoint, token, expires_at, lapsed_notified, reg_nonce, updated_at)
+             VALUES (?, ?, ?, ?, ?, 0, ?, ?)
              ON CONFLICT(space_uri, endpoint, token) DO UPDATE SET
-               expires_at = excluded.expires_at, lapsed_notified = 0, updated_at = excluded.updated_at`,
+               expires_at = excluded.expires_at, lapsed_notified = 0, reg_nonce = excluded.reg_nonce, updated_at = excluded.updated_at`,
           )
           .run(
             params.space,
@@ -3597,6 +3708,7 @@ export class GroupRepoStore {
             params.notify.endpoint,
             params.notify.token,
             expSec * 1000,
+            credJti,
             nowMs,
           );
       }
@@ -3991,41 +4103,32 @@ export class GroupRepoStore {
     return `${signingInput}.${Buffer.from(sig).toString("base64url")}`;
   }
 
-  private outboxFlushChain: Promise<void> = Promise.resolve();
+  private readonly inFlightOutboxFlushes = new Set<Promise<void>>();
 
-  async flushOutboxNotices(options: { groupDid?: string; nowMs?: number } = {}): Promise<void> {
-    const next = this.outboxFlushChain.then(
-      () => this.flushOutboxNoticesSerial(options),
-      () => this.flushOutboxNoticesSerial(options),
-    );
-    this.outboxFlushChain = next.catch(() => undefined);
-    return next;
+  async flushOutboxNotices(
+    options: { groupDid?: string; nowMs?: number; now?: () => number; retryProfile?: OutboxRetryProfile } = {},
+  ): Promise<void> {
+    const task = this.flushOutboxNoticesSerial(options);
+    const tracked = task.catch(() => undefined).finally(() => {
+      this.inFlightOutboxFlushes.delete(tracked);
+    });
+    this.inFlightOutboxFlushes.add(tracked);
+    return task;
   }
 
-  private async flushOutboxNoticesSerial(options: { groupDid?: string; nowMs?: number } = {}): Promise<void> {
-    const nowMs = options.nowMs ?? Date.now();
-    const dueRows = (
-      options.groupDid
-        ? this.db
-            .prepare(
-              `SELECT * FROM outbox_notice
-               WHERE group_did = ? AND status IN ('pending', 'leased')
-                 AND (lease_until IS NULL OR lease_until <= ?)
-               ORDER BY next_attempt_at ASC
-               LIMIT 100`,
-            )
-            .all(options.groupDid, nowMs)
-        : this.db
-            .prepare(
-              `SELECT * FROM outbox_notice
-               WHERE status IN ('pending', 'leased')
-                 AND next_attempt_at <= ?
-                 AND (lease_until IS NULL OR lease_until <= ?)
-               ORDER BY next_attempt_at ASC
-               LIMIT 100`,
-            )
-            .all(nowMs, nowMs)
-    ) as Array<{
+  async drainInFlightOutboxFlushes(): Promise<void> {
+    while (this.inFlightOutboxFlushes.size > 0) {
+      await Promise.allSettled([...this.inFlightOutboxFlushes]);
+    }
+  }
+
+  private async flushOutboxNoticesSerial(
+    options: { groupDid?: string; nowMs?: number; now?: () => number; retryProfile?: OutboxRetryProfile } = {},
+  ): Promise<void> {
+    const sampleNow = (): number => (options.now ? options.now() : (options.nowMs ?? Date.now()));
+    const selectNow = sampleNow();
+
+    type OutboxRow = {
       id: string;
       kind: "syncer_update" | "credential_revocation" | "invite_repo_update" | "source_migration_finalize";
       group_did: string;
@@ -4036,20 +4139,109 @@ export class GroupRepoStore {
       payload_json: string;
       attempts: number;
       max_attempts: number;
+      retry_profile: OutboxRetryProfile;
+      row_version: number;
+      reg_nonce: string | null;
       expires_at: number;
-    }>;
+      created_at: number;
+    };
 
-    for (const row of dueRows) {
-      if (row.expires_at <= nowMs || row.attempts >= row.max_attempts) {
-        this.db
-          .prepare("UPDATE outbox_notice SET status = 'abandoned', lease_until = NULL WHERE id = ?")
-          .run(row.id);
+    const whereParts: string[] = [
+      "status IN ('pending', 'leased')",
+      "next_attempt_at <= ?",
+      "(lease_until IS NULL OR lease_until <= ?)",
+    ];
+    const whereArgs: unknown[] = [selectNow, selectNow];
+    if (options.groupDid) {
+      whereParts.unshift("group_did = ?");
+      whereArgs.unshift(options.groupDid);
+    }
+    if (options.retryProfile) {
+      whereParts.push("retry_profile = ?");
+      whereArgs.push(options.retryProfile);
+    }
+
+    const dueRows = this.db
+      .prepare(
+        `SELECT * FROM outbox_notice
+         WHERE ${whereParts.join(" AND ")}
+         ORDER BY next_attempt_at ASC
+         LIMIT 100`,
+      )
+      .all(...whereArgs) as OutboxRow[];
+
+    for (const candidate of dueRows) {
+      const claimNow = sampleNow();
+
+      // Default profile: fenced pre-send abandonment when already expired or at max_attempts.
+      // Reliable profile (`syncer_reliable`) deliberately preserves a final attempt at or beyond 72h.
+      if (candidate.retry_profile !== "syncer_reliable") {
+        const preAbandoned = this.db
+          .prepare(
+            `UPDATE outbox_notice
+             SET status = 'abandoned', lease_until = NULL, lease_owner = NULL
+             WHERE id = ? AND row_version = ?
+               AND status IN ('pending', 'leased')
+               AND next_attempt_at <= ?
+               AND (lease_until IS NULL OR lease_until <= ?)
+               AND (expires_at <= ? OR attempts >= max_attempts)`,
+          )
+          .run(candidate.id, candidate.row_version, claimNow, claimNow, claimNow);
+        if (preAbandoned.changes > 0) continue;
+      }
+
+      const claimOwner = randomUUID();
+      const row = this.db
+        .prepare(
+          `UPDATE outbox_notice
+           SET status = 'leased', lease_until = ?, lease_owner = ?
+           WHERE id = ? AND row_version = ?
+             AND status IN ('pending', 'leased')
+             AND next_attempt_at <= ?
+             AND (lease_until IS NULL OR lease_until <= ?)
+           RETURNING *`,
+        )
+        .get(
+          claimNow + 15_000,
+          claimOwner,
+          candidate.id,
+          candidate.row_version,
+          claimNow,
+          claimNow,
+        ) as OutboxRow | undefined;
+
+      if (!row) {
+        // Rescheduled, claimed, or replaced by another worker between SELECT and claim.
         continue;
       }
 
-      this.db
-        .prepare("UPDATE outbox_notice SET status = 'leased', lease_until = ? WHERE id = ?")
-        .run(nowMs + 15_000, row.id);
+      const syncerUpdateType = row.kind === "syncer_update" ? extractSyncerUpdateType(row.payload_json) : null;
+
+      // Pre-delivery `isSyncerNoticeOwed` check for `#registrationExpired` and `#spaceDeleted`.
+      if (row.kind === "syncer_update" && row.space_uri) {
+        let owed = true;
+        if (syncerUpdateType === SYNCER_UPDATE_REGISTRATION_EXPIRED && row.token) {
+          const reg = this.db
+            .prepare("SELECT expires_at, reg_nonce FROM notify_registration WHERE space_uri = ? AND endpoint = ? AND token = ?")
+            .get(row.space_uri, row.endpoint, row.token) as { expires_at: number; reg_nonce: string } | undefined;
+          owed =
+            reg !== undefined &&
+            reg.expires_at <= claimNow &&
+            (row.reg_nonce === null || reg.reg_nonce === row.reg_nonce);
+        } else if (syncerUpdateType === SYNCER_UPDATE_SPACE_DELETED) {
+          owed = this.isSpaceDeletedOwedSync(row.group_did, row.space_uri);
+        }
+        if (!owed) {
+          this.db
+            .prepare(
+              `UPDATE outbox_notice
+               SET status = 'delivered', lease_until = NULL, lease_owner = NULL, last_error = NULL
+               WHERE id = ? AND row_version = ? AND lease_owner = ?`,
+            )
+            .run(row.id, row.row_version, claimOwner);
+          continue;
+        }
+      }
 
       let delivered = false;
       let nonRetryable = false;
@@ -4071,13 +4263,8 @@ export class GroupRepoStore {
             delivered = true;
           } else {
             errMessage = `HTTP ${res.status}`;
-            if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+            if (res.status >= 400 && res.status < 500 && !isRetryableHttpStatus(res.status)) {
               nonRetryable = true;
-              if (row.space_uri && row.token) {
-                this.db
-                  .prepare("DELETE FROM notify_registration WHERE space_uri = ? AND endpoint = ? AND token = ?")
-                  .run(row.space_uri, row.endpoint, row.token);
-              }
             }
           }
         } else if (row.kind === "credential_revocation") {
@@ -4093,7 +4280,7 @@ export class GroupRepoStore {
               groupDid: row.group_did,
               aud: writerDid,
               lxm: "com.atproto.space.notifyCredentialsRevoked",
-              nowMs,
+              nowMs: claimNow,
             });
             const url = new URL("/xrpc/com.atproto.space.notifyCredentialsRevoked", pdsOrigin).toString();
             const res = await this.noticeFetcher(url, {
@@ -4108,7 +4295,7 @@ export class GroupRepoStore {
             if (res.ok) delivered = true;
             else {
               errMessage = `HTTP ${res.status}`;
-              if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+              if (res.status >= 400 && res.status < 500 && !isRetryableHttpStatus(res.status)) {
                 nonRetryable = true;
               }
             }
@@ -4125,7 +4312,7 @@ export class GroupRepoStore {
               groupDid: row.group_did,
               aud: `${inviteeDid}#atproto_pds`,
               lxm: "com.atproto.space.notifyRepoUpdate",
-              nowMs,
+              nowMs: claimNow,
             });
             const url = new URL("/xrpc/com.atproto.space.notifyRepoUpdate", pdsOrigin).toString();
             const res = await this.noticeFetcher(url, {
@@ -4139,17 +4326,10 @@ export class GroupRepoStore {
             });
             if (res.ok) {
               delivered = true;
-              if (row.space_uri) {
-                this.db
-                  .prepare(
-                    "UPDATE invite_delivery SET status = 'delivered', last_error = NULL, updated_at = ? WHERE group_did = ? AND space_uri = ?",
-                  )
-                  .run(nowMs, row.group_did, row.space_uri);
-              }
             } else {
               const errBody = await res.text().catch(() => "");
               errMessage = `HTTP ${res.status}${errBody ? `: ${errBody.slice(0, 120)}` : ""}`;
-              if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+              if (res.status >= 400 && res.status < 500 && !isRetryableHttpStatus(res.status)) {
                 nonRetryable = true;
               }
             }
@@ -4164,7 +4344,7 @@ export class GroupRepoStore {
             groupDid: row.group_did,
             aud: targetPayload.sourceServiceDid,
             lxm: "com.atproto.server.deactivateAccount",
-            nowMs,
+            nowMs: claimNow,
           });
           const url = new URL("/group-admin/finalize-migrated-source", row.endpoint).toString();
           const res = await this.noticeFetcher(url, {
@@ -4182,7 +4362,7 @@ export class GroupRepoStore {
           if (res.ok) delivered = true;
           else {
             errMessage = `HTTP ${res.status}`;
-            if (res.status >= 400 && res.status < 500 && res.status !== 408 && res.status !== 429) {
+            if (res.status >= 400 && res.status < 500 && !isRetryableHttpStatus(res.status)) {
               nonRetryable = true;
             }
           }
@@ -4191,40 +4371,111 @@ export class GroupRepoStore {
         errMessage = err instanceof Error ? err.message : "Network error";
       }
 
+      const finishNow = sampleNow();
       const nextAttempts = row.attempts + 1;
+      const shouldAbandon =
+        nonRetryable ||
+        (row.retry_profile === "syncer_reliable"
+          ? finishNow >= row.expires_at
+          : nextAttempts >= row.max_attempts || finishNow >= row.expires_at);
+
       if (delivered) {
-        this.db
-          .prepare(
-            "UPDATE outbox_notice SET status = 'delivered', attempts = ?, lease_until = NULL, last_error = NULL WHERE id = ?",
-          )
-          .run(nextAttempts, row.id);
-      } else if (nonRetryable || nextAttempts >= row.max_attempts || row.expires_at <= nowMs) {
-        this.db
-          .prepare(
-            "UPDATE outbox_notice SET status = 'abandoned', attempts = ?, lease_until = NULL, last_error = ? WHERE id = ?",
-          )
-          .run(nextAttempts, errMessage, row.id);
-        if (row.kind === "invite_repo_update" && row.space_uri) {
-          this.db
+        const txDone = this.db.transaction(() => {
+          const res = this.db
             .prepare(
-              "UPDATE invite_delivery SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE group_did = ? AND space_uri = ?",
+              `UPDATE outbox_notice
+               SET status = 'delivered', attempts = ?, lease_until = NULL, lease_owner = NULL, last_error = NULL
+               WHERE id = ? AND row_version = ? AND lease_owner = ?`,
             )
-            .run(nextAttempts, errMessage, nowMs, row.group_did, row.space_uri);
-        }
+            .run(nextAttempts, row.id, row.row_version, claimOwner);
+          if (res.changes === 1 && row.kind === "invite_repo_update" && row.space_uri) {
+            this.db
+              .prepare(
+                "UPDATE invite_delivery SET status = 'delivered', last_error = NULL, updated_at = ? WHERE group_did = ? AND space_uri = ?",
+              )
+              .run(finishNow, row.group_did, row.space_uri);
+          }
+        });
+        txDone.immediate();
+      } else if (shouldAbandon) {
+        const txAbandon = this.db.transaction(() => {
+          const res = this.db
+            .prepare(
+              `UPDATE outbox_notice
+               SET status = 'abandoned', attempts = ?, lease_until = NULL, lease_owner = NULL, last_error = ?
+               WHERE id = ? AND row_version = ? AND lease_owner = ?`,
+            )
+            .run(nextAttempts, errMessage, row.id, row.row_version, claimOwner);
+          if (res.changes !== 1) return;
+
+          if (row.kind === "syncer_update" && row.space_uri && row.token) {
+            if (syncerUpdateType === SYNCER_UPDATE_REGISTRATION_EXPIRED) {
+              if (row.reg_nonce !== null) {
+                this.db
+                  .prepare(
+                    `DELETE FROM notify_registration
+                     WHERE space_uri = ? AND endpoint = ? AND token = ?
+                       AND expires_at <= ?
+                       AND reg_nonce = ?`,
+                  )
+                  .run(row.space_uri, row.endpoint, row.token, finishNow, row.reg_nonce);
+              } else {
+                // Defensive runtime fallback for unbound legacy NULL-nonce expiry notices: never wildcard-delete
+                // a renewed registration; unlatch still-lapsed registrations so future writes recover cleanly.
+                this.db
+                  .prepare(
+                    `UPDATE notify_registration
+                     SET lapsed_notified = 0
+                     WHERE space_uri = ? AND endpoint = ? AND token = ?
+                       AND expires_at <= ?
+                       AND lapsed_notified = 1`,
+                  )
+                  .run(row.space_uri, row.endpoint, row.token, row.created_at);
+              }
+            } else if (nonRetryable && syncerUpdateType !== SYNCER_UPDATE_SPACE_DELETED && row.reg_nonce !== null) {
+              this.db
+                .prepare(
+                  `DELETE FROM notify_registration
+                   WHERE space_uri = ? AND endpoint = ? AND token = ? AND reg_nonce = ?`,
+                )
+                .run(row.space_uri, row.endpoint, row.token, row.reg_nonce);
+            }
+          }
+
+          if (row.kind === "invite_repo_update" && row.space_uri) {
+            this.db
+              .prepare(
+                "UPDATE invite_delivery SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE group_did = ? AND space_uri = ?",
+              )
+              .run(nextAttempts, errMessage, finishNow, row.group_did, row.space_uri);
+          }
+        });
+        txAbandon.immediate();
       } else {
-        const backoffMs = Math.min(1000 * 2 ** (nextAttempts - 1), 10_000);
-        this.db
-          .prepare(
-            "UPDATE outbox_notice SET status = 'pending', attempts = ?, lease_until = NULL, next_attempt_at = ?, last_error = ? WHERE id = ?",
-          )
-          .run(nextAttempts, nowMs + backoffMs, errMessage, row.id);
-        if (row.kind === "invite_repo_update" && row.space_uri) {
-          this.db
+        const backoffMs =
+          row.retry_profile === "syncer_reliable"
+            ? Math.floor(
+                SYNCER_NOTICE_RETRY_DELAYS_MS[Math.min(nextAttempts, SYNCER_NOTICE_RETRY_DELAYS_MS.length) - 1]! *
+                  (0.5 + 0.5 * this.jitterRandom()),
+              )
+            : Math.min(1000 * 2 ** (nextAttempts - 1), 10_000);
+        const txRetry = this.db.transaction(() => {
+          const res = this.db
             .prepare(
-              "UPDATE invite_delivery SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE group_did = ? AND space_uri = ?",
+              `UPDATE outbox_notice
+               SET status = 'pending', attempts = ?, lease_until = NULL, lease_owner = NULL, next_attempt_at = ?, last_error = ?
+               WHERE id = ? AND row_version = ? AND lease_owner = ?`,
             )
-            .run(nextAttempts, errMessage, nowMs, row.group_did, row.space_uri);
-        }
+            .run(nextAttempts, finishNow + backoffMs, errMessage, row.id, row.row_version, claimOwner);
+          if (res.changes === 1 && row.kind === "invite_repo_update" && row.space_uri) {
+            this.db
+              .prepare(
+                "UPDATE invite_delivery SET status = 'failed', attempts = ?, last_error = ?, updated_at = ? WHERE group_did = ? AND space_uri = ?",
+              )
+              .run(nextAttempts, errMessage, finishNow, row.group_did, row.space_uri);
+          }
+        });
+        txRetry.immediate();
       }
     }
   }
@@ -4331,8 +4582,9 @@ export class GroupRepoStore {
     };
     stopAfterState?: "remote_cleanup_queued" | "remote_cleanup_drained" | "plc_tombstoned";
     nowMs?: number;
+    now?: () => number;
   }): Promise<void> {
-    const nowMs = params.nowMs ?? Date.now();
+    const nowMs = params.nowMs ?? params.now?.() ?? Date.now();
     return this.locks.withGroupRepoLock(params.groupDid, async () => {
       let journal = this.db
         .prepare("SELECT * FROM group_deletion_journal WHERE group_did = ?")
@@ -4486,31 +4738,72 @@ export class GroupRepoStore {
       if (params.stopAfterState === "remote_cleanup_queued") return;
 
       // State 2: `remote_cleanup_drained` (while PLC DID is still live & resolvable!)
+      const liveNow: () => number = params.now ?? (() => Date.now());
       if (journal.status === "remote_cleanup_queued") {
         for (let pass = 0; pass < 6; pass += 1) {
+          const passNow = liveNow();
           const remaining = this.db
             .prepare(
               "SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND status IN ('pending', 'leased')",
             )
             .get(params.groupDid) as { cnt: number };
           if (remaining.cnt === 0) break;
-          // Force immediate drain attempt for deletion notices
+          // Force immediate drain attempt ONLY on non-leased rows (never clobbering an active worker's live lease).
           this.db
             .prepare(
-              "UPDATE outbox_notice SET next_attempt_at = 0, lease_until = NULL WHERE group_did = ? AND status IN ('pending', 'leased')",
+              `UPDATE outbox_notice
+               SET next_attempt_at = 0, lease_until = NULL, lease_owner = NULL
+               WHERE group_did = ?
+                 AND (status = 'pending' OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?)))`,
             )
-            .run(params.groupDid);
-          await this.flushOutboxNotices({ groupDid: params.groupDid, nowMs });
+            .run(params.groupDid, passNow);
+          await this.flushOutboxNotices({ groupDid: params.groupDid, now: liveNow });
+          // If another in-process flusher (e.g. 500ms background timer) currently holds a live lease on a row
+          // for this group, give that in-flight HTTP POST a brief bounded window to settle before the next pass.
+          const leasedNow = (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND status = 'leased' AND lease_until > ?",
+              )
+              .get(params.groupDid, liveNow()) as { cnt: number }
+          ).cnt;
+          if (leasedNow > 0) {
+            await Promise.race([
+              this.drainInFlightOutboxFlushes(),
+              new Promise<void>((resolve) => setTimeout(resolve, 150)),
+            ]);
+          }
         }
-        // Abandon any still-failing notices after bounded attempts so deletion never wedges permanently
-        this.db
-          .prepare(
-            "UPDATE outbox_notice SET status = 'abandoned', lease_until = NULL WHERE group_did = ? AND status IN ('pending', 'leased')",
-          )
-          .run(params.groupDid);
-        this.db
-          .prepare("UPDATE group_deletion_journal SET status = 'remote_cleanup_drained', updated_at = ? WHERE group_did = ?")
-          .run(nowMs, params.groupDid);
+        // Atomically abandon non-leased rows and refuse to advance if any active worker still holds a live lease!
+        const txDrain = this.db.transaction(() => {
+          const drainCheckNow = liveNow();
+          this.db
+            .prepare(
+              `UPDATE outbox_notice
+               SET status = 'abandoned', lease_until = NULL, lease_owner = NULL, row_version = row_version + 1
+               WHERE group_did = ?
+                 AND (status = 'pending' OR (status = 'leased' AND (lease_until IS NULL OR lease_until <= ?)))`,
+            )
+            .run(params.groupDid, drainCheckNow);
+          const activeLeases = (
+            this.db
+              .prepare(
+                "SELECT COUNT(*) AS cnt FROM outbox_notice WHERE group_did = ? AND status = 'leased' AND lease_until > ?",
+              )
+              .get(params.groupDid, drainCheckNow) as { cnt: number }
+          ).cnt;
+          if (activeLeases > 0) {
+            throw new GroupHostHttpError(
+              409,
+              "OutboxDrainIncomplete",
+              "Group outbox notices are still actively leased.",
+            );
+          }
+          this.db
+            .prepare("UPDATE group_deletion_journal SET status = 'remote_cleanup_drained', updated_at = ? WHERE group_did = ?")
+            .run(drainCheckNow, params.groupDid);
+        });
+        txDrain.immediate();
         journal.status = "remote_cleanup_drained";
       }
 
@@ -4555,7 +4848,7 @@ export class GroupRepoStore {
    * keyset pagination (`group_did ASC`) and a persistent wrap-around cursor so permanently or
    * transiently failing PLC tombstones never starve later account deletions.
    */
-  async sweepIncompleteDeletionJournals(nowMs = Date.now()): Promise<void> {
+  async sweepIncompleteDeletionJournals(nowMs?: number, liveNow?: () => number): Promise<void> {
     const PAGE_SIZE = 20;
     const MAX_PER_SWEEP = 200;
     const stmtUnbounded = this.db.prepare(
@@ -4591,7 +4884,11 @@ export class GroupRepoStore {
         cursor = row.group_did;
         this.deletionSweepCursorDid = cursor;
         processed += 1;
-        await this.executeOrResumeDeleteAccount({ groupDid: row.group_did, nowMs }).catch(() => undefined);
+        await this.executeOrResumeDeleteAccount({
+          groupDid: row.group_did,
+          ...(nowMs !== undefined ? { nowMs } : {}),
+          ...(liveNow !== undefined ? { now: liveNow } : {}),
+        }).catch(() => undefined);
       }
 
       if (batch.length < limit) {

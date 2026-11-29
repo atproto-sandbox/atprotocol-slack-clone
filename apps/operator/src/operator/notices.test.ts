@@ -5,7 +5,16 @@ import { join } from "node:path";
 import test, { after } from "node:test";
 import { closeDb, getRawDb } from "../lib/db";
 import { dmConversationUri, dmInboxUri } from "@flock/protocol/keys";
-import { advanceSpaceRev, pruneNotices, purgeSpaceNotifications, readNotices, recordSpaceWake, recordWriteNotification } from "./notices";
+import {
+  advanceSpaceRev,
+  pruneNotices,
+  purgeSpaceNotifications,
+  readNotices,
+  recordOperatorWebhookWrite,
+  recordSpaceWake,
+  recordWriteNotification,
+} from "./notices";
+import { WebhookAuthError } from "./errors";
 
 const DIRECTORY = mkdtempSync(join(tmpdir(), "slack-notifications-test-"));
 const SERVICE_REF = "did:web:localhost%3A3000#atproto_flock_operator";
@@ -196,4 +205,114 @@ test("a cursor above head, from another database, is reset, and a deleted space'
   for (let index = 0; index < 1_001; index += 1) recordWriteNotification(notice(OTHER_CHANNEL, index));
   purgeSpaceNotifications(OTHER_CHANNEL);
   assert.equal((getRawDb().prepare("SELECT count(*) AS count FROM space_notification_space_floor WHERE space_uri=?").get(OTHER_CHANNEL) as { count: number }).count, 0);
+});
+
+test("Wave 3B: 2-arg and 3-arg advanceSpaceRev, atomic recordOperatorWebhookWrite wake from dormancy with TTL-aware renew_at, and fenced atomic purgeSpaceNotifications", () => {
+  reset();
+  getRawDb().prepare("DELETE FROM notification_registration_archive").run();
+  const t0 = 1_760_000_000_000;
+
+  // 1. 2-arg & 3-arg advanceSpaceRev with dormant wake and future-clock rollback clamp
+  getRawDb()
+    .prepare(
+      `INSERT INTO notification_registration
+         (service_ref, space_uri, expires_at, token, renew_at, last_activity_at, dormant_at, ttl_ms, generation)
+       VALUES (?, ?, ?, 'tok-adv', ?, ?, ?, ?, 1)`,
+    )
+    .run(SERVICE_REF, CHANNEL, t0 + 60_000, t0 + 6 * 3_600_000, t0 - 3_600_000, t0 - 1_000, 60_000);
+
+  // 3-arg advanceSpaceRev wakes dormant row using stored 60s ttl_ms (30% margin = 18s -> renew_at = expires_at - 18s)
+  advanceSpaceRev(CHANNEL, "3kabcdefghij3", t0);
+  const afterWake = getRawDb()
+    .prepare("SELECT last_space_rev, last_activity_at, dormant_at, renew_at FROM notification_registration WHERE space_uri = ?")
+    .get(CHANNEL) as { last_space_rev: string; last_activity_at: number; dormant_at: number | null; renew_at: number };
+  assert.equal(afterWake.last_space_rev, "3kabcdefghij3");
+  assert.equal(afterWake.last_activity_at, t0);
+  assert.equal(afterWake.dormant_at, null);
+  assert.equal(afterWake.renew_at, t0 + 60_000 - 18_000, "woken short-TTL row restores 30% warm margin from ttl_ms");
+
+  // 2-arg backwards-compatible advanceSpaceRev still advances rev monotonically
+  advanceSpaceRev(CHANNEL, "3kabcdefghij4");
+  const after2Arg = getRawDb()
+    .prepare("SELECT last_space_rev FROM notification_registration WHERE space_uri = ?")
+    .get(CHANNEL) as { last_space_rev: string };
+  assert.equal(after2Arg.last_space_rev, "3kabcdefghij4");
+
+  // 2. Atomic recordOperatorWebhookWrite authenticates, writes notice, wakes dormant row, and refuses purged/wrong token with zero orphan notices
+  getRawDb()
+    .prepare("UPDATE notification_registration SET dormant_at = ?, renew_at = ?, expires_at = ?, ttl_ms = 60000 WHERE space_uri = ?")
+    .run(t0, t0 + 6 * 3_600_000, t0 + 10_000, CHANNEL);
+  const headBefore = readNotices([]).head;
+  // expires_at - 18s = t0 - 8s <= t0 -> warmRenewAt <= nowMs -> renew_at = 0 (immediate renewal!)
+  recordOperatorWebhookWrite({
+    space: CHANNEL,
+    token: "tok-adv",
+    repo: "did:plc:writer",
+    repoRev: "rev-wake",
+    spaceRev: "3kabcdefghij5",
+    nowMs: t0,
+  });
+  assert.equal(readNotices([]).head, headBefore + 1);
+  const wokenImmediate = getRawDb()
+    .prepare("SELECT dormant_at, renew_at, last_space_rev FROM notification_registration WHERE space_uri = ?")
+    .get(CHANNEL) as { dormant_at: number | null; renew_at: number; last_space_rev: string };
+  assert.equal(wokenImmediate.dormant_at, null);
+  assert.equal(wokenImmediate.renew_at, 0, "when warmRenewAt <= nowMs, wake sets renew_at = 0");
+  assert.equal(wokenImmediate.last_space_rev, "3kabcdefghij5");
+
+  // Wrong token throws WebhookAuthError and inserts zero notices
+  assert.throws(
+    () =>
+      recordOperatorWebhookWrite({
+        space: CHANNEL,
+        token: "wrong-tok",
+        repo: "did:plc:writer",
+        repoRev: "rev-bad",
+        spaceRev: "3kabcdefghij6",
+        nowMs: t0,
+      }),
+    WebhookAuthError,
+  );
+  assert.equal(readNotices([]).head, headBefore + 1, "rejected webhook must write zero orphan notices");
+
+  // 3. Fenced atomic purgeSpaceNotifications: wrong token/generation or expectedAbsence on existing row aborts cleanly
+  assert.equal(purgeSpaceNotifications(CHANNEL, { expectedToken: "wrong-tok", expectedGeneration: 1, recordArchive: true }), false);
+  assert.equal(purgeSpaceNotifications(CHANNEL, { expectedToken: "tok-adv", expectedGeneration: 2, recordArchive: true }), false);
+  assert.equal(purgeSpaceNotifications(CHANNEL, { expectedAbsence: true, recordArchive: true }), false);
+  assert.equal(
+    getRawDb().prepare("SELECT 1 FROM notification_registration_archive WHERE space_uri = ?").get(CHANNEL),
+    undefined,
+    "failed fence must not write archive row",
+  );
+
+  // Matching (token, generation) purges atomically and allocates strictly monotonic archive seq
+  assert.equal(purgeSpaceNotifications(CHANNEL, { expectedToken: "tok-adv", expectedGeneration: 1, recordArchive: true }), true);
+  assert.equal(rowCount("space_uri = ?", CHANNEL), 0);
+  const seq1 = (
+    getRawDb().prepare("SELECT seq FROM notification_registration_archive WHERE space_uri = ?").get(CHANNEL) as { seq: number }
+  ).seq;
+  assert.ok(seq1 >= 1);
+
+  // expectedAbsence succeeds when row is absent and bumps archive seq monotonically
+  assert.equal(purgeSpaceNotifications(CHANNEL, { expectedAbsence: true, recordArchive: true }), true);
+  const seq2 = (
+    getRawDb().prepare("SELECT seq FROM notification_registration_archive WHERE space_uri = ?").get(CHANNEL) as { seq: number }
+  ).seq;
+  assert.ok(seq2 > seq1, "re-archiving must allocate a strictly greater monotonic seq");
+
+  // Concurrent archive during webhook: now purged -> recordOperatorWebhookWrite throws WebhookAuthError with zero orphan notices
+  const headAfterPurge = readNotices([]).head;
+  assert.throws(
+    () =>
+      recordOperatorWebhookWrite({
+        space: CHANNEL,
+        token: "tok-adv",
+        repo: "did:plc:writer",
+        repoRev: "rev-after-archive",
+        spaceRev: "3kabcdefghij9",
+        nowMs: t0,
+      }),
+    WebhookAuthError,
+  );
+  assert.equal(readNotices([]).head, headAfterPurge);
 });

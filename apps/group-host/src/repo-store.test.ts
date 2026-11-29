@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createSign, generateKeyPairSync, randomUUID } from "node:crypto";
+import { createHash, createSign, generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer as createHttpServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
@@ -27,6 +27,11 @@ import { createServiceJwt } from "@atproto/xrpc-server";
 import { expandGroupScopes, groupAdminScopes } from "@flock/protocol/scopes";
 import { SCHEMA_TABLE_CLASSIFICATION } from "./db";
 import { isPermissionSubset } from "./rbac";
+import {
+  SYNCER_BEST_EFFORT_RETRY_WINDOW_MS,
+  SYNCER_NOTICE_RETRY_DELAYS_MS,
+  SYNCER_RELIABLE_RETRY_WINDOW_MS,
+} from "./repo-store";
 import {
   completeGroupOAuthFlow,
   startMockPersonalPds,
@@ -2749,6 +2754,920 @@ test("R15 full org.atgrp.* namespace reservation (public, space validate:false, 
         }),
       (err: unknown) => (err as { status?: number }).status === 400,
     );
+  } finally {
+    await gh.close();
+    await pds.close();
+    await plc.close();
+  }
+});
+
+const FIELD_GUIDE_P256_N = 0xffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551n;
+
+function toHighSP256Signature(sigHeader: string): string {
+  const match = /^([^=]+)=:([A-Za-z0-9+/=]+):$/.exec(sigHeader.trim());
+  assert.ok(match, `unexpected RFC 9421 signature header: ${sigHeader}`);
+  const [, label, b64] = match;
+  const raw = Buffer.from(b64!, "base64");
+  assert.equal(raw.byteLength, 64);
+  const s = BigInt(`0x${raw.subarray(32, 64).toString("hex")}`);
+  const highS = s > FIELD_GUIDE_P256_N / 2n ? s : FIELD_GUIDE_P256_N - s;
+  assert.ok(highS > FIELD_GUIDE_P256_N / 2n);
+  const out = Buffer.concat([raw.subarray(0, 32), Buffer.from(highS.toString(16).padStart(64, "0"), "hex")]);
+  return `${label}=:${out.toString("base64")}:`;
+}
+
+test("Field Guide Ch. 3.3 & 5.5: Group Host accepts high-S P-256 credential PoP and private-space PDS-less did:web member delegation", async () => {
+  const plc = await startMockPlcServer();
+  const pds = await startMockPersonalPds(plc);
+
+  const erinDid = "did:web:erin.example" as DidString;
+  const strangerDid = "did:web:stranger.example" as DidString;
+  const erinSigningKey = await P256Keypair.create({ exportable: true });
+  const strangerSigningKey = await P256Keypair.create({ exportable: true });
+
+  const didWebDocs: Record<string, Record<string, unknown>> = {
+    "https://erin.example/.well-known/did.json": {
+      "@context": ["https://www.w3.org/ns/did/v1"],
+      id: erinDid,
+      // PDS-less did:web: #atproto signing key only, intentionally zero #atproto_pds service entries
+      verificationMethod: [
+        {
+          id: `${erinDid}#atproto`,
+          type: "Multikey",
+          controller: erinDid,
+          publicKeyMultibase: erinSigningKey.did().slice("did:key:".length),
+        },
+      ],
+    },
+    "https://stranger.example/.well-known/did.json": {
+      "@context": ["https://www.w3.org/ns/did/v1"],
+      id: strangerDid,
+      verificationMethod: [
+        {
+          id: `${strangerDid}#atproto`,
+          type: "Multikey",
+          controller: strangerDid,
+          publicKeyMultibase: strangerSigningKey.did().slice("did:key:".length),
+        },
+      ],
+    },
+  };
+
+  const gh = await startTestGroupHost({
+    plc,
+    overrides: {
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        const doc = didWebDocs[url];
+        if (doc) {
+          return new Response(JSON.stringify(doc), {
+            status: 200,
+            headers: { "content-type": "application/did+ld+json" },
+          });
+        }
+        return fetch(input, init);
+      },
+    },
+  });
+
+  try {
+    const alice = await pds.registerUser("alice-fg.test");
+    const flow = await completeGroupOAuthFlow({
+      groupHost: gh,
+      pds,
+      user: alice,
+      scope: groupAdminScopes().join(" "),
+      prompt: "create",
+      createParams: {
+        displayName: "Field Guide Interop Group",
+        handle: "fg-interop.groups.localhost",
+        joinPolicy: "invite",
+        publicMeta: false,
+      },
+    });
+    const dpop = flow.dpop;
+    const token = flow.tokenResponse!.access_token;
+    const groupDid = flow.tokenResponse!.sub as DidString;
+    const membersSpace = `at:space/${groupDid}/org.atgrp.members/self` as SpaceRefString;
+
+    // Create a private channel whose policy grants read:true ONLY to role "reader-role" (publicRead: false)
+    const createRoleRes = await dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.space.putRecord`, {
+      method: "POST",
+      accessToken: token,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        space: membersSpace,
+        repo: groupDid,
+        collection: "org.atgrp.role",
+        rkey: "reader-role",
+        record: { $type: "org.atgrp.role", displayName: "Private Reader", permissions: [] },
+      }),
+    });
+    assert.equal(createRoleRes.status, 200);
+
+    const createPrivateSpaceRes = await dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.space.createSpace`, {
+      method: "POST",
+      accessToken: token,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        spaceType: "new.flock.channel",
+        skey: "private-family",
+        policy: {
+          $type: "org.atgrp.policy",
+          publicRead: false,
+          unlisted: true,
+          grants: [
+            { role: "admin", read: true, write: true },
+            { role: "reader-role", read: true, write: false },
+          ],
+        },
+      }),
+    });
+    assert.equal(createPrivateSpaceRes.status, 200);
+    const privateSpace = `at:space/${groupDid}/new.flock.channel/private-family` as SpaceRefString;
+
+    // Admit Erin (PDS-less did:web) with "reader-role"
+    const admitErinRes = await dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.space.putRecord`, {
+      method: "POST",
+      accessToken: token,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        space: membersSpace,
+        repo: groupDid,
+        collection: "org.atgrp.membership",
+        rkey: erinDid,
+        record: { $type: "org.atgrp.membership", roles: ["reader-role"], createdAt: new Date().toISOString() },
+      }),
+    });
+    assert.equal(admitErinRes.status, 200);
+
+    // 1. Erin self-signs a delegation token bound to privateSpace & <groupDid>#atproto_pds and exchanges it
+    const erinCredKey = await P256Keypair.create({ exportable: true });
+    const erinDelegation = await createDelegationToken({
+      iss: erinDid,
+      sub: privateSpace,
+      aud: spaceHostAud(groupDid),
+      keypair: erinSigningKey,
+    });
+    const erinAuthRes = await fetch(`${gh.url}/xrpc/com.atproto.space.authorizeSpaceSync`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        space: privateSpace,
+        delegationToken: erinDelegation,
+        credentialKey: erinCredKey.did(),
+      }),
+    });
+    assert.equal(erinAuthRes.status, 200, "PDS-less did:web member must authorize on private space");
+    const { credential: erinCred } = (await erinAuthRes.json()) as { credential: string; spaceRev: string };
+
+    // 2. Erin reads listWriters with normal PoP bound to bare groupDid
+    const { headers: normalPop } = await createSpaceSigHeaders({
+      keypair: erinCredKey,
+      authorization: `Atproto-Space-Credential ${erinCred}`,
+      audience: groupDid,
+    });
+    const listNormalRes = await fetch(
+      `${gh.url}/xrpc/com.atproto.space.listWriters?space=${encodeURIComponent(privateSpace)}`,
+      { headers: normalPop },
+    );
+    assert.equal(listNormalRes.status, 200);
+
+    // 3. High-S P-256 ECDSA credential PoP (WebCrypto / Rust p256 interop) is accepted both directly and over HTTP
+    const highSPop = {
+      ...normalPop,
+      signature: toHighSP256Signature(normalPop.signature),
+    };
+    assert.notEqual(highSPop.signature, normalPop.signature);
+    await gh.repoStore.verifyGroupSpaceCredential({
+      spaceUri: privateSpace,
+      expectedAudienceDid: groupDid,
+      method: "GET",
+      url: `${gh.url}/xrpc/com.atproto.space.listWriters?space=${encodeURIComponent(privateSpace)}`,
+      headers: highSPop,
+    });
+    const listHighSRes = await fetch(
+      `${gh.url}/xrpc/com.atproto.space.listWriters?space=${encodeURIComponent(privateSpace)}`,
+      { headers: highSPop },
+    );
+    assert.equal(listHighSRes.status, 200, "high-S P-256 PoP signature must succeed on listWriters");
+
+    // 4. Non-member PDS-less did:web is denied with SpaceNotFound (closed existence oracle on private space)
+    const strangerCredKey = await P256Keypair.create({ exportable: true });
+    const strangerDelegation = await createDelegationToken({
+      iss: strangerDid,
+      sub: privateSpace,
+      aud: spaceHostAud(groupDid),
+      keypair: strangerSigningKey,
+    });
+    const strangerAuthRes = await fetch(`${gh.url}/xrpc/com.atproto.space.authorizeSpaceSync`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        space: privateSpace,
+        delegationToken: strangerDelegation,
+        credentialKey: strangerCredKey.did(),
+      }),
+    });
+    assert.equal(strangerAuthRes.status, 400);
+    const strangerErr = (await strangerAuthRes.json()) as { error?: string };
+    assert.equal(strangerErr.error, "SpaceNotFound");
+  } finally {
+    await gh.close();
+    await pds.close();
+    await plc.close();
+  }
+});
+
+test("Wave 3A: 72h reliable lifecycle outbox retries 425/429/503 with jittered delays, respects next_attempt_at, enforces single-key precedence, second-lapse replacement, NULL-nonce unlatch, and row_version fencing", async () => {
+  const plc = await startMockPlcServer();
+  const pds = await startMockPersonalPds(plc);
+
+  type RecordedPost = { url: string; body: Record<string, unknown> };
+  const posts: RecordedPost[] = [];
+  let webhookHandler: (url: string, body: Record<string, unknown>) => Promise<Response> = async () =>
+    new Response(null, { status: 200 });
+
+  const gh = await startTestGroupHost({
+    plc,
+    overrides: {
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("http://syncer.test/")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          if (url.endsWith("/xrpc/com.atproto.space.confirmRegistration")) {
+            return new Response(JSON.stringify({ challenge: body.challenge }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          posts.push({ url, body });
+          return webhookHandler(url, body);
+        }
+        return fetch(input, init);
+      },
+    },
+  });
+
+  try {
+    const alice = await pds.registerUser("alice-w3a.test");
+    const flow = await completeGroupOAuthFlow({
+      groupHost: gh,
+      pds,
+      user: alice,
+      scope: groupAdminScopes().join(" "),
+      prompt: "create",
+      createParams: {
+        displayName: "Wave 3A Outbox Group",
+        handle: "w3a-outbox.groups.localhost",
+        joinPolicy: "open",
+        publicMeta: true,
+      },
+    });
+    const dpop = flow.dpop;
+    const token = flow.tokenResponse!.access_token;
+    const groupDid = flow.tokenResponse!.sub as DidString;
+
+    const createChan = async (skey: string) => {
+      const res = await dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.space.createSpace`, {
+        method: "POST",
+        accessToken: token,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          spaceType: "new.flock.channel",
+          skey,
+          policy: {
+            $type: "org.atgrp.policy",
+            publicRead: true,
+            grants: [{ role: "admin", read: true, write: true }],
+          },
+        }),
+      });
+      assert.equal(res.status, 200);
+      return `at:space/${groupDid}/new.flock.channel/${skey}` as SpaceRefString;
+    };
+
+    const chanA = await createChan("reliable-a");
+    const chanB = await createChan("precedence-b");
+    const chanC = await createChan("reinsert-c");
+    const syncerEndpoint = "http://syncer.test";
+
+    const registerSyncer = async (space: SpaceRefString, hookTok: string) => {
+      const credKey = await P256Keypair.create({ exportable: true });
+      const del = await createDelegationToken({
+        iss: alice.did as DidString,
+        sub: space,
+        aud: spaceHostAud(groupDid),
+        keypair: alice.signingKey,
+      });
+      const res = await fetch(`${gh.url}/xrpc/com.atproto.space.authorizeSpaceSync`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          space,
+          delegationToken: del,
+          credentialKey: credKey.did(),
+          notify: { endpoint: syncerEndpoint, token: hookTok },
+        }),
+      });
+      assert.equal(res.status, 200);
+    };
+
+    // Deterministic jitter = 1.0x (upstream formula: (0.5 + 0.5 * random()) * delay)
+    gh.repoStore.jitterRandom = () => 1;
+
+    // -------------------------------------------------------------------------
+    // 1. Reliable #registrationExpired retries across 425 -> 429 -> 503 with exact
+    //    [1m, 10m, 1h, 6h, 12h] delays, respects next_attempt_at on group-scoped flush,
+    //    and performs a final attempt at/beyond 72h before abandoning & deleting reg!
+    // -------------------------------------------------------------------------
+    await registerSyncer(chanA, "tok-rel-a");
+    const regA1 = gh.db
+      .prepare("SELECT reg_nonce FROM notify_registration WHERE space_uri = ? AND token = 'tok-rel-a'")
+      .get(chanA) as { reg_nonce: string };
+    assert.ok(regA1.reg_nonce);
+
+    const t0 = Date.now() + 3_600_000;
+    // Expire registration A
+    gh.db
+      .prepare("UPDATE notify_registration SET expires_at = ? WHERE space_uri = ? AND token = 'tok-rel-a'")
+      .run(t0 - 1_000, chanA);
+
+    // Enqueue lapsed expiry notice via write on chanA
+    const putMsg = async (space: SpaceRefString, rkey: string) => {
+      const res = await dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.space.putRecord`, {
+        method: "POST",
+        accessToken: token,
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          space,
+          repo: groupDid,
+          collection: "new.flock.message",
+          rkey,
+          record: { $type: "new.flock.message", text: rkey, createdAt: new Date().toISOString() },
+        }),
+      });
+      assert.equal(res.status, 200);
+    };
+    // Backdate expires_at well in the past so the live write triggers #registrationExpired
+    gh.db
+      .prepare("UPDATE notify_registration SET expires_at = ? WHERE space_uri = ? AND token = 'tok-rel-a'")
+      .run(Date.now() - 10_000, chanA);
+    await putMsg(chanA, "3jzfcijpj2z2a");
+
+    const rowAfterEnqueue = gh.db
+      .prepare("SELECT id, retry_profile, expires_at, created_at, reg_nonce, next_attempt_at FROM outbox_notice WHERE space_uri = ?")
+      .get(chanA) as {
+        id: string;
+        retry_profile: string;
+        expires_at: number;
+        created_at: number;
+        reg_nonce: string | null;
+        next_attempt_at: number;
+      };
+    assert.equal(rowAfterEnqueue.retry_profile, "syncer_reliable");
+    assert.equal(rowAfterEnqueue.expires_at, rowAfterEnqueue.created_at + SYNCER_RELIABLE_RETRY_WINDOW_MS);
+    assert.equal(rowAfterEnqueue.reg_nonce, regA1.reg_nonce);
+
+    let clockMs = rowAfterEnqueue.created_at;
+    const statusSeq = [425, 429, 503, 503, 503, 503];
+    let callIdx = 0;
+    webhookHandler = async () => {
+      const st = statusSeq[callIdx++] ?? 503;
+      return new Response("retry", { status: st });
+    };
+
+    posts.length = 0;
+    for (let step = 0; step < SYNCER_NOTICE_RETRY_DELAYS_MS.length; step += 1) {
+      await gh.repoStore.flushOutboxNotices({ groupDid, now: () => clockMs });
+      assert.equal(posts.length, step + 1, `attempt ${step + 1} should have fired`);
+      const st = gh.db
+        .prepare("SELECT status, attempts, next_attempt_at FROM outbox_notice WHERE id = ?")
+        .get(rowAfterEnqueue.id) as { status: string; attempts: number; next_attempt_at: number };
+      assert.equal(st.status, "pending");
+      assert.equal(st.attempts, step + 1);
+      const expectedDelay = SYNCER_NOTICE_RETRY_DELAYS_MS[step]!;
+      assert.equal(st.next_attempt_at, clockMs + expectedDelay);
+
+      // Group-scoped flush BEFORE next_attempt_at MUST NOT fire!
+      await gh.repoStore.flushOutboxNotices({ groupDid, now: () => st.next_attempt_at - 1 });
+      assert.equal(posts.length, step + 1, "group-scoped flush must respect next_attempt_at");
+      clockMs = st.next_attempt_at;
+    }
+
+    // Verify jitter bounds (0.5x when jitterRandom()=0, 1.0x when jitterRandom()=1)
+    gh.repoStore.jitterRandom = () => 0;
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => clockMs });
+    const afterMinJitter = gh.db
+      .prepare("SELECT next_attempt_at FROM outbox_notice WHERE id = ?")
+      .get(rowAfterEnqueue.id) as { next_attempt_at: number };
+    assert.equal(afterMinJitter.next_attempt_at, clockMs + Math.floor(SYNCER_NOTICE_RETRY_DELAYS_MS[4]! * 0.5));
+    gh.repoStore.jitterRandom = () => 1;
+
+    // Jump past the 72-hour deadline: syncer_reliable MUST still perform one final attempt at/beyond 72h, then abandon!
+    const finalClock = rowAfterEnqueue.expires_at + 5_000;
+    const postsBeforeFinal = posts.length;
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => finalClock });
+    assert.equal(posts.length, postsBeforeFinal + 1, "syncer_reliable must make a final attempt at/beyond 72h");
+    const abandonedRow = gh.db
+      .prepare("SELECT status FROM outbox_notice WHERE id = ?")
+      .get(rowAfterEnqueue.id) as { status: string };
+    assert.equal(abandonedRow.status, "abandoned");
+    assert.equal(
+      gh.db.prepare("SELECT 1 FROM notify_registration WHERE space_uri = ? AND token = 'tok-rel-a'").get(chanA),
+      undefined,
+      "abandoning #registrationExpired with matching reg_nonce must delete the lapsed registration",
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Single-key precedence, archive-import stale #spaceDeleted clearing,
+    //    second-lapse replacement, and version-1 abandonment safety
+    // -------------------------------------------------------------------------
+    await registerSyncer(chanB, "tok-prec-b");
+    const regB1 = gh.db
+      .prepare("SELECT reg_nonce FROM notify_registration WHERE space_uri = ? AND token = 'tok-prec-b'")
+      .get(chanB) as { reg_nonce: string };
+
+    // Expire regB1 and trigger #registrationExpired
+    gh.db
+      .prepare("UPDATE notify_registration SET expires_at = ? WHERE space_uri = ? AND token = 'tok-prec-b'")
+      .run(Date.now() - 5_000, chanB);
+    await putMsg(chanB, "3jzfcijpj2z2b");
+    const precExpRow = gh.db
+      .prepare("SELECT payload_json, reg_nonce FROM outbox_notice WHERE space_uri = ?")
+      .get(chanB) as { payload_json: string; reg_nonce: string };
+    assert.equal((JSON.parse(precExpRow.payload_json) as { update: { $type: string } }).update.$type, "com.atproto.space.notifySpaceUpdate#registrationExpired");
+    assert.equal(precExpRow.reg_nonce, regB1.reg_nonce);
+
+    // Second lapse while v1 #registrationExpired is still pending:
+    // Re-register (gets new reg_nonce v2), then let v2 lapse, then write -> replaces v1 with v2!
+    await registerSyncer(chanB, "tok-prec-b");
+    const regB2 = gh.db
+      .prepare("SELECT reg_nonce FROM notify_registration WHERE space_uri = ? AND token = 'tok-prec-b'")
+      .get(chanB) as { reg_nonce: string };
+    assert.notEqual(regB2.reg_nonce, regB1.reg_nonce, "renewal must assign a fresh reg_nonce");
+
+    // First verify that if v1 #registrationExpired is flushed while v2 is active/not-lapsed, it is suppressed (no POST)
+    posts.length = 0;
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => Date.now() + 600_000 });
+    assert.equal(posts.length, 0, "non-owed v1 #registrationExpired must be suppressed without POSTing");
+
+    // Re-seed an obsolete pending v1 #registrationExpired, then lapse v2 -> second lapse replaces v1 with v2!
+    gh.db.prepare(
+      `UPDATE outbox_notice SET status = 'pending', attempts = 3, next_attempt_at = ?, reg_nonce = ?, expires_at = ? WHERE space_uri = ?`,
+    ).run(Date.now() + 3_600_000, regB1.reg_nonce, Date.now() + SYNCER_RELIABLE_RETRY_WINDOW_MS, chanB);
+    gh.db
+      .prepare("UPDATE notify_registration SET expires_at = ?, lapsed_notified = 0 WHERE space_uri = ? AND token = 'tok-prec-b'")
+      .run(Date.now() - 5_000, chanB);
+    await putMsg(chanB, "3jzfcijpj2z2c");
+
+    const v2ExpRow = gh.db
+      .prepare("SELECT attempts, reg_nonce, status FROM outbox_notice WHERE space_uri = ?")
+      .get(chanB) as { attempts: number; reg_nonce: string; status: string };
+    assert.equal(v2ExpRow.status, "pending");
+    assert.equal(v2ExpRow.attempts, 0, "second lapse must reset attempts to 0");
+    assert.equal(v2ExpRow.reg_nonce, regB2.reg_nonce, "second lapse must replace obsolete v1 reg_nonce with v2");
+
+    // Deliver v2 expiry notice cleanly
+    webhookHandler = async () => new Response(null, { status: 200 });
+    posts.length = 0;
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => Date.now() + 1_000 });
+    assert.equal(posts.length, 1);
+    assert.equal((posts[0]!.body.update as { $type: string }).$type, "com.atproto.space.notifySpaceUpdate#registrationExpired");
+
+    // Re-register chanB, deleteSpace -> #spaceDeleted replaces pending #registrationExpired!
+    await registerSyncer(chanB, "tok-prec-b");
+    gh.db
+      .prepare("UPDATE notify_registration SET expires_at = ? WHERE space_uri = ? AND token = 'tok-prec-b'")
+      .run(Date.now() - 5_000, chanB);
+    await putMsg(chanB, "3jzfcijpj2z2d");
+    const delRes = await dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.space.deleteSpace`, {
+      method: "POST",
+      accessToken: token,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ space: chanB }),
+    });
+    assert.equal(delRes.status, 200);
+    const delOutbox = gh.db
+      .prepare("SELECT payload_json, retry_profile, status, reg_nonce FROM outbox_notice WHERE space_uri = ?")
+      .get(chanB) as { payload_json: string; retry_profile: string; status: string; reg_nonce: string | null };
+    assert.equal((JSON.parse(delOutbox.payload_json) as { update: { $type: string } }).update.$type, "com.atproto.space.notifySpaceUpdate#spaceDeleted");
+    assert.equal(delOutbox.retry_profile, "syncer_reliable");
+    assert.equal(delOutbox.status, "pending");
+    assert.equal(delOutbox.reg_nonce, null);
+
+    // While #spaceDeleted is owed & pending, enqueuing #registrationExpired does NOT overwrite it or latch lapsed_notified!
+    gh.db
+      .prepare(
+        `INSERT OR REPLACE INTO notify_registration (space_uri, group_did, endpoint, token, expires_at, lapsed_notified, updated_at, reg_nonce)
+         VALUES (?, ?, ?, 'tok-prec-b', ?, 0, ?, 'nonce-prec-del-check')`,
+      )
+      .run(chanB, groupDid, syncerEndpoint, Date.now() - 5_000, Date.now() - 60_000);
+    gh.db.transaction(() => {
+      (gh.repoStore as unknown as {
+        enqueueSyncerSpaceUpdateSync: (p: Record<string, unknown>) => void;
+      }).enqueueSyncerSpaceUpdateSync({
+        groupDid,
+        spaceUri: chanB,
+        update: { $type: "com.atproto.space.notifySpaceUpdate#repoWrite", repo: groupDid, repoRev: "3jzfcijpj2z2e", spaceRev: "3jzfcijpj2z2e" },
+        nowMs: Date.now(),
+      });
+    }).immediate();
+    const stillDel = gh.db
+      .prepare("SELECT payload_json FROM outbox_notice WHERE space_uri = ?")
+      .get(chanB) as { payload_json: string };
+    assert.equal((JSON.parse(stillDel.payload_json) as { update: { $type: string } }).update.$type, "com.atproto.space.notifySpaceUpdate#spaceDeleted");
+    const regAfterDelGuard = gh.db
+      .prepare("SELECT lapsed_notified FROM notify_registration WHERE space_uri = ? AND token = 'tok-prec-b'")
+      .get(chanB) as { lapsed_notified: number };
+    assert.equal(regAfterDelGuard.lapsed_notified, 0, "must not latch lapsed_notified while owed #spaceDeleted is pending");
+
+    // Archive import clears deleted_at: (a) flushing suppresses stale #spaceDeleted without POSTing!
+    gh.db.prepare("UPDATE group_space SET deleted_at = NULL WHERE space_uri = ?").run(chanB);
+    posts.length = 0;
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => Date.now() + 1_000 });
+    assert.equal(posts.length, 0, "stale #spaceDeleted after deleted_at cleared must be suppressed without POSTing");
+    const suppressedDel = gh.db
+      .prepare("SELECT status FROM outbox_notice WHERE space_uri = ?")
+      .get(chanB) as { status: string };
+    assert.equal(suppressedDel.status, "delivered");
+
+    // (b) If stale #spaceDeleted is still pending in backoff after deleted_at cleared, a subsequent write/expiry replaces it immediately!
+    gh.db
+      .prepare("UPDATE outbox_notice SET status = 'pending', next_attempt_at = ? WHERE space_uri = ?")
+      .run(Date.now() + 3_600_000, chanB);
+    await registerSyncer(chanB, "tok-prec-b");
+    await putMsg(chanB, "3jzfcijpj2z2f");
+    const replacedByWrite = gh.db
+      .prepare("SELECT payload_json, retry_profile, expires_at, created_at FROM outbox_notice WHERE space_uri = ?")
+      .get(chanB) as { payload_json: string; retry_profile: string; expires_at: number; created_at: number };
+    assert.equal((JSON.parse(replacedByWrite.payload_json) as { update: { $type: string } }).update.$type, "com.atproto.space.defs#repoWrite");
+    assert.equal(replacedByWrite.retry_profile, "default");
+    assert.equal(replacedByWrite.expires_at, replacedByWrite.created_at + SYNCER_BEST_EFFORT_RETRY_WINDOW_MS);
+
+    // -------------------------------------------------------------------------
+    // 3. Legacy NULL-nonce expiry abandonment unlatches lapsed_notified = 0
+    //    without deleting the registration (nor a renewed registration)
+    // -------------------------------------------------------------------------
+    await registerSyncer(chanC, "tok-null-c");
+    const tNull = Date.now();
+    gh.db
+      .prepare("UPDATE notify_registration SET expires_at = ?, lapsed_notified = 1 WHERE space_uri = ? AND token = 'tok-null-c'")
+      .run(tNull - 5_000, chanC);
+    gh.db.prepare(
+      `INSERT INTO outbox_notice (
+         id, kind, group_did, coalesce_key, endpoint, token, space_uri, payload_json,
+         attempts, max_attempts, next_attempt_at, expires_at, status, created_at, retry_profile, row_version, reg_nonce
+       ) VALUES ('ob-null-nonce', 'syncer_update', ?, ?, ?, 'tok-null-c', ?, ?, 0, 1000000, ?, ?, 'pending', ?, 'syncer_reliable', 1, NULL)`,
+    ).run(
+      groupDid,
+      `syncer\u0000${chanC}\u0000${syncerEndpoint}\u0000tok-null-c`,
+      syncerEndpoint,
+      chanC,
+      JSON.stringify({
+        space: chanC,
+        token: "tok-null-c",
+        update: { $type: "com.atproto.space.notifySpaceUpdate#registrationExpired", spaceRev: "3jzfcijpj2z2a" },
+      }),
+      tNull,
+      tNull + SYNCER_RELIABLE_RETRY_WINDOW_MS,
+      tNull,
+    );
+    webhookHandler = async () => new Response("bad request", { status: 400 });
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => tNull + 1_000 });
+    const regAfterNullAbandon = gh.db
+      .prepare("SELECT lapsed_notified FROM notify_registration WHERE space_uri = ? AND token = 'tok-null-c'")
+      .get(chanC) as { lapsed_notified: number } | undefined;
+    assert.ok(regAfterNullAbandon, "NULL-nonce expiry abandonment must not wildcard-delete registration");
+    assert.equal(regAfterNullAbandon.lapsed_notified, 0, "NULL-nonce expiry abandonment must unlatch lapsed_notified = 0");
+
+    // -------------------------------------------------------------------------
+    // 4. Unique reg_nonce across delete + reinsert prevents old 4xx cleanup
+    //    from deleting the replacement registration
+    // -------------------------------------------------------------------------
+    await registerSyncer(chanC, "tok-reins-c");
+    const oldNonce = (
+      gh.db.prepare("SELECT reg_nonce FROM notify_registration WHERE space_uri = ? AND token = 'tok-reins-c'").get(chanC) as {
+        reg_nonce: string;
+      }
+    ).reg_nonce;
+    await putMsg(chanC, "3jzfcijpj2z2g");
+    // Delete & reinsert registration with same (space, endpoint, token)
+    gh.db.prepare("DELETE FROM notify_registration WHERE space_uri = ? AND token = 'tok-reins-c'").run(chanC);
+    await registerSyncer(chanC, "tok-reins-c");
+    const newNonce = (
+      gh.db.prepare("SELECT reg_nonce FROM notify_registration WHERE space_uri = ? AND token = 'tok-reins-c'").get(chanC) as {
+        reg_nonce: string;
+      }
+    ).reg_nonce;
+    assert.notEqual(newNonce, oldNonce);
+    // Flush the older #repoWrite notice (bound to oldNonce) receiving 400 -> must NOT delete replacement registration!
+    webhookHandler = async () => new Response("rejected", { status: 400 });
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => Date.now() + 1_000 });
+    assert.ok(
+      gh.db.prepare("SELECT 1 FROM notify_registration WHERE space_uri = ? AND token = 'tok-reins-c' AND reg_nonce = ?").get(chanC, newNonce),
+      "old-nonce 4xx cleanup must never delete replacement registration",
+    );
+
+    // -------------------------------------------------------------------------
+    // 5. Row-version coalescing fence + concurrent-worker claim fence +
+    //    fresh per-claim timestamp when tail claim is reached > 15s after batch start
+    // -------------------------------------------------------------------------
+    let releaseBlockedPost!: () => void;
+    let enteredBlockedPost!: () => void;
+    const blockedPostPromise = new Promise<void>((r) => {
+      releaseBlockedPost = r;
+    });
+    const enteredPromise = new Promise<void>((r) => {
+      enteredBlockedPost = r;
+    });
+
+    await putMsg(chanC, "3jzfcijpj2z2h");
+    const origVer = (
+      gh.db.prepare("SELECT row_version FROM outbox_notice WHERE space_uri = ? AND token = 'tok-reins-c' AND status = 'pending'").get(chanC) as {
+        row_version: number;
+      }
+    ).row_version;
+
+    webhookHandler = async () => {
+      enteredBlockedPost();
+      await blockedPostPromise;
+      return new Response(null, { status: 200 });
+    };
+    const flush1 = gh.repoStore.flushOutboxNotices({ groupDid, now: () => Date.now() + 1_000 });
+    await enteredPromise;
+
+    // While flush1's POST is blocked in flight, a newer write coalesces over the same key (bumping row_version)!
+    await putMsg(chanC, "3jzfcijpj2z2i");
+    const bumpedRow = gh.db
+      .prepare("SELECT row_version, status FROM outbox_notice WHERE space_uri = ? AND token = 'tok-reins-c'")
+      .get(chanC) as { row_version: number; status: string };
+    assert.ok(bumpedRow.row_version > origVer);
+    assert.equal(bumpedRow.status, "pending");
+
+    // Release flush1's older POST (200 OK): its completion fence MUST NOT mark the newer payload delivered!
+    releaseBlockedPost();
+    await flush1;
+    const afterStaleComplete = gh.db
+      .prepare("SELECT status, row_version FROM outbox_notice WHERE space_uri = ? AND token = 'tok-reins-c'")
+      .get(chanC) as { status: string; row_version: number };
+    assert.equal(afterStaleComplete.status, "pending", "stale POST completion must not mark newer coalesced payload delivered");
+    assert.equal(afterStaleComplete.row_version, bumpedRow.row_version);
+
+    // Flush now delivers the newer payload cleanly
+    webhookHandler = async () => new Response(null, { status: 200 });
+    posts.length = 0;
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => Date.now() + 1_000 });
+    assert.equal(posts.length, 1);
+    assert.equal(
+      (gh.db.prepare("SELECT status FROM outbox_notice WHERE space_uri = ? AND token = 'tok-reins-c'").get(chanC) as { status: string }).status,
+      "delivered",
+    );
+
+    // Fresh per-claim timestamp: 2 pending rows; first POST takes 20s of virtual clock;
+    // second row's claim MUST use fresh claimNow (+20s) so its lease_until is claimNow + 15_000, not startNow + 15_000!
+    let virtualNow = Date.now() + 100_000;
+    gh.db.prepare(
+      `INSERT INTO outbox_notice (id, kind, group_did, endpoint, token, space_uri, payload_json, next_attempt_at, expires_at, status, created_at, retry_profile, row_version)
+       VALUES ('ob-tail-1', 'syncer_update', ?, ?, 'tok-reins-c', ?, ?, ?, ?, 'pending', ?, 'default', 1),
+              ('ob-tail-2', 'syncer_update', ?, ?, 'tok-reins-c', ?, ?, ?, ?, 'pending', ?, 'default', 1)`,
+    ).run(
+      groupDid, syncerEndpoint, chanC,
+      JSON.stringify({ space: chanC, token: "tok-reins-c", update: { $type: "com.atproto.space.notifySpaceUpdate#repoWrite", repo: groupDid, repoRev: "3jzfcijpj2z2j", spaceRev: "3jzfcijpj2z2j" } }),
+      virtualNow - 1, virtualNow + 60_000, virtualNow,
+      groupDid, syncerEndpoint, chanC,
+      JSON.stringify({ space: chanC, token: "tok-reins-c", update: { $type: "com.atproto.space.notifySpaceUpdate#repoWrite", repo: groupDid, repoRev: "3jzfcijpj2z2k", spaceRev: "3jzfcijpj2z2k" } }),
+      virtualNow, virtualNow + 60_000, virtualNow,
+    );
+    let observedTailLeaseUntil: number | null = null;
+    let firstTail = true;
+    webhookHandler = async () => {
+      if (firstTail) {
+        firstTail = false;
+        virtualNow += 20_000; // 20s elapses (> 15s lease!) before tail row is claimed
+        return new Response(null, { status: 200 });
+      }
+      const r = gh.db.prepare("SELECT lease_until FROM outbox_notice WHERE id = 'ob-tail-2'").get() as { lease_until: number | null };
+      observedTailLeaseUntil = r.lease_until;
+      return new Response(null, { status: 200 });
+    };
+    const batchStartNow = virtualNow;
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => virtualNow });
+    assert.ok(
+      observedTailLeaseUntil !== null && observedTailLeaseUntil >= batchStartNow + 20_000 + 15_000,
+      `tail claim must receive fresh claimNow + 15s lease, got ${observedTailLeaseUntil} vs batchStart=${batchStartNow}`,
+    );
+
+    // Concurrent-worker claim fence: worker B claims, fails & reschedules row between worker A's SELECT and claim!
+    const tRace = Date.now() + 200_000;
+    gh.db.prepare(
+      `INSERT INTO outbox_notice (id, kind, group_did, endpoint, token, space_uri, payload_json, next_attempt_at, expires_at, status, created_at, retry_profile, row_version)
+       VALUES ('ob-race-1', 'syncer_update', ?, ?, 'tok-reins-c', ?, ?, ?, ?, 'pending', ?, 'syncer_reliable', 1),
+              ('ob-race-2', 'syncer_update', ?, ?, 'tok-reins-c', ?, ?, ?, ?, 'pending', ?, 'syncer_reliable', 1)`,
+    ).run(
+      groupDid, syncerEndpoint, chanC,
+      JSON.stringify({ space: chanC, token: "tok-reins-c", update: { $type: "com.atproto.space.notifySpaceUpdate#repoWrite", repo: groupDid, repoRev: "3jzfcijpj2z2l", spaceRev: "3jzfcijpj2z2l" } }),
+      tRace, tRace + SYNCER_RELIABLE_RETRY_WINDOW_MS, tRace,
+      groupDid, syncerEndpoint, chanC,
+      JSON.stringify({ space: chanC, token: "tok-reins-c", update: { $type: "com.atproto.space.notifySpaceUpdate#repoWrite", repo: groupDid, repoRev: "3jzfcijpj2z2m", spaceRev: "3jzfcijpj2z2m" } }),
+      tRace + 1, tRace + SYNCER_RELIABLE_RETRY_WINDOW_MS, tRace,
+    );
+    let raceFirst = true;
+    posts.length = 0;
+    webhookHandler = async () => {
+      if (raceFirst) {
+        raceFirst = false;
+        // Simulate worker B failing & rescheduling ob-race-2 into the future while worker A is processing ob-race-1!
+        gh.db
+          .prepare("UPDATE outbox_notice SET attempts = 1, next_attempt_at = ?, status = 'pending', lease_until = NULL, lease_owner = NULL WHERE id = 'ob-race-2'")
+          .run(tRace + 60_000);
+      }
+      return new Response(null, { status: 200 });
+    };
+    await gh.repoStore.flushOutboxNotices({ groupDid, now: () => tRace + 10 });
+    assert.equal(posts.length, 1, "worker A's claim must skip ob-race-2 rescheduled into the future by worker B");
+    assert.equal(
+      (gh.db.prepare("SELECT status FROM outbox_notice WHERE id = 'ob-race-2'").get() as { status: string }).status,
+      "pending",
+    );
+  } finally {
+    await gh.close();
+    await pds.close();
+    await plc.close();
+  }
+});
+
+test("Wave 3A: executeOrResumeDeleteAccount retries transient outbox failures, refuses remote_cleanup_drained with 409 OutboxDrainIncomplete while a POST lease is live, and completes once settled", async () => {
+  const plc = await startMockPlcServer();
+  const pds = await startMockPersonalPds(plc);
+
+  let releaseHeldDeletePost!: () => void;
+  let enteredHeldDeletePost!: () => void;
+  const heldDeletePost = new Promise<void>((r) => {
+    releaseHeldDeletePost = r;
+  });
+  const enteredDeletePost = new Promise<void>((r) => {
+    enteredHeldDeletePost = r;
+  });
+
+  let spaceDeletedAttempts = 0;
+  let holdFirstSpaceDeleted = false;
+
+  const gh = await startTestGroupHost({
+    plc,
+    overrides: {
+      fetchImpl: async (input, init) => {
+        const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (url.startsWith("http://syncer-del.test/")) {
+          const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+          if (url.endsWith("/xrpc/com.atproto.space.confirmRegistration")) {
+            return new Response(JSON.stringify({ challenge: body.challenge }), {
+              status: 200,
+              headers: { "content-type": "application/json" },
+            });
+          }
+          const updateType = (body.update as { $type?: string } | undefined)?.$type;
+          if (updateType === "com.atproto.space.notifySpaceUpdate#spaceDeleted") {
+            spaceDeletedAttempts += 1;
+            if (holdFirstSpaceDeleted && spaceDeletedAttempts === 1) {
+              enteredHeldDeletePost();
+              await heldDeletePost;
+              return new Response(null, { status: 200 });
+            }
+            if (spaceDeletedAttempts === 1) {
+              return new Response("transient", { status: 503 });
+            }
+          }
+          return new Response(null, { status: 200 });
+        }
+        return fetch(input, init);
+      },
+    },
+  });
+
+  try {
+    const alice = await pds.registerUser("alice-del-w3a.test");
+    const setupDeletableGroup = async (handle: string) => {
+      const created = await completeGroupOAuthFlow({
+        groupHost: gh,
+        pds,
+        user: alice,
+        scope: groupAdminScopes().join(" "),
+        prompt: "create",
+        createParams: { displayName: handle, handle, joinPolicy: "open", publicMeta: true },
+      });
+      const groupDid = created.tokenResponse!.sub as DidString;
+      const steppedUp = await completeGroupOAuthFlow({
+        groupHost: gh,
+        pds,
+        user: alice,
+        scope: groupAdminScopes().join(" "),
+        prompt: "login",
+        loginHint: groupDid,
+      });
+      const tok = steppedUp.tokenResponse!.access_token;
+      const dpop = steppedUp.dpop;
+      const metaSpace = `at:space/${groupDid}/org.atgrp.meta/self` as SpaceRefString;
+      const credKey = await P256Keypair.create({ exportable: true });
+      const del = await createDelegationToken({
+        iss: alice.did as DidString,
+        sub: metaSpace,
+        aud: spaceHostAud(groupDid),
+        keypair: alice.signingKey,
+      });
+      const authRes = await fetch(`${gh.url}/xrpc/com.atproto.space.authorizeSpaceSync`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          space: metaSpace,
+          delegationToken: del,
+          credentialKey: credKey.did(),
+          notify: { endpoint: "http://syncer-del.test", token: `tok-${handle}` },
+        }),
+      });
+      assert.equal(authRes.status, 200);
+      await dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.server.requestAccountDelete`, {
+        method: "POST",
+        accessToken: tok,
+      });
+      const claim = (await (
+        await dpop.fetchWithDpop(`${gh.url}/group-admin/claim-action-token`, {
+          method: "POST",
+          accessToken: tok,
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ group: groupDid, purpose: "delete_account" }),
+        })
+      ).json()) as { token: string };
+      return { groupDid, dpop, tok, deleteToken: claim.token };
+    };
+
+    // Case A: Transient 503 on #spaceDeleted drain recovers on pass 2 and completes cleanly
+    spaceDeletedAttempts = 0;
+    holdFirstSpaceDeleted = false;
+    const grpA = await setupDeletableGroup("del-retry.groups.localhost");
+    const delARes = await grpA.dpop.fetchWithDpop(`${gh.url}/xrpc/com.atproto.server.deleteAccount`, {
+      method: "POST",
+      accessToken: grpA.tok,
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ did: grpA.groupDid, password: grpA.groupDid, token: grpA.deleteToken }),
+    });
+    assert.equal(delARes.status, 200);
+    assert.ok(spaceDeletedAttempts >= 2, "transient 503 during deleteAccount drain must retry and succeed");
+
+    // Case B: Live-leased #spaceDeleted POST held across all 6 drain passes -> 409 OutboxDrainIncomplete!
+    spaceDeletedAttempts = 0;
+    holdFirstSpaceDeleted = true;
+    const grpB = await setupDeletableGroup("del-leased.groups.localhost");
+    // Queue remote_cleanup_queued first
+    const tokenHashHex = createHash("sha256").update(grpB.deleteToken, "utf8").digest("hex");
+    await gh.repoStore.executeOrResumeDeleteAccount({
+      groupDid: grpB.groupDid,
+      initCall: {
+        actorDid: alice.did,
+        password: grpB.groupDid,
+        tokenHashHex,
+        session: {
+          sessionKind: "group",
+          authorizingUserDid: alice.did,
+          authenticatedAt: Date.now(),
+          loginStepUpAt: Date.now(),
+        },
+      },
+      stopAfterState: "remote_cleanup_queued",
+    });
+
+    // Background worker claims & holds the #spaceDeleted POST in flight (using a virtual clock that advances >15s before claim!)
+    const liveClock = Date.now() + 30_000;
+    const bgFlush = gh.repoStore.flushOutboxNotices({ groupDid: grpB.groupDid, now: () => liveClock });
+    await enteredDeletePost;
+
+    // Attempting to drain while the lease is live MUST fail with 409 OutboxDrainIncomplete and stay in remote_cleanup_queued!
+    await assert.rejects(
+      () =>
+        gh.repoStore.executeOrResumeDeleteAccount({
+          groupDid: grpB.groupDid,
+          now: () => liveClock,
+        }),
+      (err: unknown) =>
+        (err as { status?: number; code?: string }).status === 409 &&
+        (err as { code?: string }).code === "OutboxDrainIncomplete",
+    );
+    const jMid = gh.db
+      .prepare("SELECT status FROM group_deletion_journal WHERE group_did = ?")
+      .get(grpB.groupDid) as { status: string };
+    assert.equal(jMid.status, "remote_cleanup_queued", "must not advance to remote_cleanup_drained while lease is live");
+
+    // Release the held POST; resume succeeds and purges cleanly!
+    releaseHeldDeletePost();
+    await bgFlush;
+    await gh.repoStore.executeOrResumeDeleteAccount({
+      groupDid: grpB.groupDid,
+      now: () => liveClock,
+    });
+    const jDone = gh.db
+      .prepare("SELECT status FROM group_deletion_journal WHERE group_did = ?")
+      .get(grpB.groupDid) as { status: string };
+    assert.equal(jDone.status, "purged");
   } finally {
     await gh.close();
     await pds.close();

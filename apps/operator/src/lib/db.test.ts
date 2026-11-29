@@ -127,3 +127,95 @@ test("OPERATION_TAKEOVER_MIGRATION = 4 upgrades a pre-R13 6-state operation tabl
   assert.ok(indexes.includes("operation_workspace_recovery"), "operation_workspace_recovery index present");
   assert.ok(indexes.includes("operation_workspace_stalled"), "operation_workspace_stalled index present");
 });
+
+test("Wave 3B schema upgrade adds hybrid renewal columns and archive fence table, backfills valid rows once with local Date.now(), and preserves empty-token reset", () => {
+  closeDb();
+  const upgradeDir = mkdtempSync(join(tmpdir(), "slack-db-w3b-upgrade-test-"));
+  const upgradePath = join(upgradeDir, "pre-w3b.db");
+  const prevDbPath = process.env.DATABASE_PATH;
+  try {
+    const legacy = new BetterSqlite3(upgradePath);
+    legacy.exec(`
+      CREATE TABLE schema_migration (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);
+      INSERT INTO schema_migration VALUES (1, 1700000000), (3, 1700000001), (4, 1700000002), (5, 1700000003), (6, 1700000004);
+      CREATE TABLE notification_registration (
+        service_ref TEXT NOT NULL,
+        space_uri TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        workspace_uri TEXT,
+        token TEXT NOT NULL DEFAULT '',
+        renew_at INTEGER NOT NULL DEFAULT 0,
+        last_space_rev TEXT,
+        generation INTEGER NOT NULL DEFAULT 1,
+        PRIMARY KEY (service_ref, space_uri)
+      );
+    `);
+    const wsUri = "at:space/did:plc:w3bupgrade11111111111111/new.flock.workspace/self";
+    const activeSpace = "at:space/did:plc:w3bupgrade11111111111111/new.flock.channel/general";
+    const emptyTokSpace = "at:space/did:plc:w3bupgrade11111111111111/new.flock.channel/legacy";
+    const stagedSpace = "at:space/did:plc:w3bupgrade11111111111111/new.flock.channel/staged";
+    const futureExpires = Date.now() + 24 * 3_600_000;
+    legacy
+      .prepare(
+        `INSERT INTO notification_registration (service_ref, space_uri, expires_at, workspace_uri, token, renew_at, generation)
+         VALUES (?, ?, ?, ?, 'tok-valid', ?, 1),
+                (?, ?, ?, ?, '', ?, 1),
+                (?, ?, 0, ?, 'tok-staged', 0, 1)`,
+      )
+      .run(
+        SERVICE_REF, activeSpace, futureExpires, wsUri, futureExpires - 180_000,
+        SERVICE_REF, emptyTokSpace, futureExpires, wsUri, futureExpires - 180_000,
+        SERVICE_REF, stagedSpace, wsUri,
+      );
+    legacy.close();
+
+    process.env.DATABASE_PATH = upgradePath;
+    const beforeOpen = Date.now();
+    const db = getRawDb();
+    const afterOpen = Date.now();
+
+    const cols = (db.prepare("PRAGMA table_info(notification_registration)").all() as Array<{ name: string }>).map((c) => c.name);
+    for (const col of ["last_activity_at", "dormant_at", "ttl_ms", "renew_lease_owner", "renew_lease_until"]) {
+      assert.ok(cols.includes(col), `expected upgraded column ${col}`);
+    }
+    assert.ok(
+      db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'notification_registration_archive'").get(),
+      "notification_registration_archive table must exist",
+    );
+
+    const activeRow = db
+      .prepare("SELECT last_activity_at, dormant_at, ttl_ms, expires_at FROM notification_registration WHERE space_uri = ?")
+      .get(activeSpace) as { last_activity_at: number; dormant_at: number | null; ttl_ms: number; expires_at: number };
+    assert.ok(
+      activeRow.last_activity_at >= beforeOpen && activeRow.last_activity_at <= afterOpen,
+      "valid row must be backfilled with local Date.now(), not authority expires_at",
+    );
+    assert.equal(activeRow.dormant_at, null);
+    assert.equal(activeRow.ttl_ms, 600_000);
+
+    const emptyRow = db
+      .prepare("SELECT last_activity_at, expires_at, renew_at FROM notification_registration WHERE space_uri = ?")
+      .get(emptyTokSpace) as { last_activity_at: number; expires_at: number; renew_at: number };
+    assert.equal(emptyRow.last_activity_at, 0);
+    assert.equal(emptyRow.expires_at, 0, "empty-token reset preserved");
+    assert.equal(emptyRow.renew_at, 0, "empty-token reset preserved");
+
+    const stagedRow = db
+      .prepare("SELECT last_activity_at, expires_at FROM notification_registration WHERE space_uri = ?")
+      .get(stagedSpace) as { last_activity_at: number; expires_at: number };
+    assert.equal(stagedRow.last_activity_at, 0);
+    assert.equal(stagedRow.expires_at, 0);
+
+    // Reopening again must NOT overwrite already-backfilled last_activity_at
+    closeDb();
+    const db2 = getRawDb();
+    const activeRow2 = db2
+      .prepare("SELECT last_activity_at FROM notification_registration WHERE space_uri = ?")
+      .get(activeSpace) as { last_activity_at: number };
+    assert.equal(activeRow2.last_activity_at, activeRow.last_activity_at, "backfill must run only once");
+  } finally {
+    closeDb();
+    process.env.DATABASE_PATH = prevDbPath;
+    rmSync(upgradeDir, { recursive: true, force: true });
+  }
+});

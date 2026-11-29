@@ -764,3 +764,157 @@ test("migrateLegacySpaceUrisSync idempotently rewrites Group Host space URIs whi
     db.close();
   }
 });
+
+test("openGroupHostDb upgrades an existing R15 DB to reliable 72h outbox schema, backfills unique reg_nonce, upgrades pending lifecycle notices, and unlatches stuck lapsed_notified", () => {
+  const dir = mkdtempSync(join(tmpdir(), "gh-r15-upgrade-"));
+  try {
+    const dbPath = join(dir, "r15-pre-reliable.db");
+    const initDb = openGroupHostDb(dbPath);
+    const groupDid = "did:plc:upgradegrp111111111111";
+    const spaceA = `at:space/${groupDid}/new.flock.channel/general`;
+    const spaceB = `at:space/${groupDid}/new.flock.channel/random`;
+    const spaceC = `at:space/${groupDid}/new.flock.channel/archived`;
+    const nowMs = Date.now();
+    const tCreated = nowMs - 120_000;
+
+    // Simulate a pre-Wave-3A R15 database by stripping the new columns/values via table rebuild
+    // while keeping host_meta atgrp_schema_version = ATGRP_SCHEMA_VERSION.
+    initDb.pragma("foreign_keys = OFF");
+    initDb.exec(`
+      DROP TABLE notify_registration;
+      CREATE TABLE notify_registration (
+        space_uri TEXT NOT NULL,
+        group_did TEXT NOT NULL,
+        endpoint TEXT NOT NULL,
+        token TEXT NOT NULL,
+        expires_at INTEGER NOT NULL,
+        lapsed_notified INTEGER NOT NULL DEFAULT 0,
+        updated_at INTEGER NOT NULL,
+        PRIMARY KEY (space_uri, endpoint, token)
+      );
+      DROP TABLE outbox_notice;
+      CREATE TABLE outbox_notice (
+        id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        group_did TEXT NOT NULL,
+        coalesce_key TEXT,
+        endpoint TEXT NOT NULL,
+        token TEXT,
+        space_uri TEXT,
+        writer_did TEXT,
+        payload_json TEXT NOT NULL,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        max_attempts INTEGER NOT NULL DEFAULT 10,
+        next_attempt_at INTEGER NOT NULL,
+        lease_until INTEGER,
+        expires_at INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'pending',
+        last_error TEXT,
+        created_at INTEGER NOT NULL
+      );
+    `);
+
+    // 1. Lapsed registration A with pending legacy #registrationExpired outbox notice (60s expires_at, 10 max_attempts)
+    initDb.prepare(
+      `INSERT INTO notify_registration (space_uri, group_did, endpoint, token, expires_at, lapsed_notified, updated_at)
+       VALUES (?, ?, 'http://127.0.0.1:4001/hook', 'tok-a', ?, 1, ?)`,
+    ).run(spaceA, groupDid, tCreated - 10_000, tCreated - 60_000);
+    initDb.prepare(
+      `INSERT INTO outbox_notice (id, kind, group_did, coalesce_key, endpoint, token, space_uri, payload_json, attempts, max_attempts, next_attempt_at, expires_at, status, created_at)
+       VALUES ('ob-exp-a', 'syncer_update', ?, ?, 'http://127.0.0.1:4001/hook', 'tok-a', ?, ?, 2, 10, ?, ?, 'pending', ?)`,
+    ).run(
+      groupDid,
+      `syncer\u0000${spaceA}\u0000http://127.0.0.1:4001/hook\u0000tok-a`,
+      spaceA,
+      JSON.stringify({
+        space: spaceA,
+        token: "tok-a",
+        update: { $type: "com.atproto.space.notifySpaceUpdate#registrationExpired", spaceRev: "3jzfcijpj2z2a" },
+      }),
+      nowMs + 10_000,
+      tCreated + 60_000,
+      tCreated,
+    );
+
+    // 2. Stuck lapsed registration B: lapsed_notified = 1 with NO pending outbox row (e.g. previous notice abandoned)
+    initDb.prepare(
+      `INSERT INTO notify_registration (space_uri, group_did, endpoint, token, expires_at, lapsed_notified, updated_at)
+       VALUES (?, ?, 'http://127.0.0.1:4001/hook', 'tok-b', ?, 1, ?)`,
+    ).run(spaceB, groupDid, tCreated - 5_000, tCreated - 60_000);
+
+    // 3. Pending legacy #spaceDeleted notice on space C (60s expires_at) + pending best-effort #repoWrite notice
+    initDb.prepare(
+      `INSERT INTO outbox_notice (id, kind, group_did, coalesce_key, endpoint, token, space_uri, payload_json, attempts, max_attempts, next_attempt_at, expires_at, status, created_at)
+       VALUES ('ob-del-c', 'syncer_update', ?, ?, 'http://127.0.0.1:4001/hook', 'tok-c', ?, ?, 1, 10, ?, ?, 'pending', ?)`,
+    ).run(
+      groupDid,
+      `syncer\u0000${spaceC}\u0000http://127.0.0.1:4001/hook\u0000tok-c`,
+      spaceC,
+      JSON.stringify({
+        space: spaceC,
+        token: "tok-c",
+        update: { $type: "com.atproto.space.notifySpaceUpdate#spaceDeleted" },
+      }),
+      nowMs + 10_000,
+      tCreated + 60_000,
+      tCreated,
+    );
+    initDb.prepare(
+      `INSERT INTO outbox_notice (id, kind, group_did, coalesce_key, endpoint, token, space_uri, payload_json, attempts, max_attempts, next_attempt_at, expires_at, status, created_at)
+       VALUES ('ob-write-a', 'syncer_update', ?, ?, 'http://127.0.0.1:4001/hook', 'tok-w', ?, ?, 0, 10, ?, ?, 'pending', ?)`,
+    ).run(
+      groupDid,
+      `syncer\u0000${spaceA}\u0000http://127.0.0.1:4001/hook\u0000tok-w`,
+      spaceA,
+      JSON.stringify({
+        space: spaceA,
+        token: "tok-w",
+        update: { $type: "com.atproto.space.notifySpaceUpdate#repoWrite", repo: groupDid, repoRev: "3jzfcijpj2z2b", spaceRev: "3jzfcijpj2z2b" },
+      }),
+      nowMs,
+      tCreated + 60_000,
+      tCreated,
+    );
+    initDb.close();
+
+    // Reopen through openGroupHostDb() to run migrateReliableOutboxSchemaSync
+    const upgraded = openGroupHostDb(dbPath);
+    try {
+      const regA = upgraded
+        .prepare("SELECT reg_nonce, lapsed_notified FROM notify_registration WHERE space_uri = ?")
+        .get(spaceA) as { reg_nonce: string; lapsed_notified: number };
+      const regB = upgraded
+        .prepare("SELECT reg_nonce, lapsed_notified FROM notify_registration WHERE space_uri = ?")
+        .get(spaceB) as { reg_nonce: string; lapsed_notified: number };
+      assert.ok(regA.reg_nonce && regA.reg_nonce.length > 0, "regA must get a backfilled reg_nonce");
+      assert.ok(regB.reg_nonce && regB.reg_nonce.length > 0, "regB must get a backfilled reg_nonce");
+      assert.notEqual(regA.reg_nonce, regB.reg_nonce, "backfilled reg_nonce values must be unique per row");
+      assert.equal(regA.lapsed_notified, 1, "regA still has pending #registrationExpired outbox row so stays latched");
+      assert.equal(regB.lapsed_notified, 0, "stuck regB with no pending #registrationExpired must be unlatched");
+
+      const obExpA = upgraded
+        .prepare("SELECT retry_profile, expires_at, reg_nonce FROM outbox_notice WHERE id = 'ob-exp-a'")
+        .get() as { retry_profile: string; expires_at: number; reg_nonce: string | null };
+      assert.equal(obExpA.retry_profile, "syncer_reliable");
+      assert.equal(obExpA.expires_at, tCreated + 72 * 3_600_000);
+      assert.equal(obExpA.reg_nonce, regA.reg_nonce, "pending #registrationExpired must bind to matching still-lapsed reg_nonce");
+
+      const obDelC = upgraded
+        .prepare("SELECT retry_profile, expires_at, reg_nonce FROM outbox_notice WHERE id = 'ob-del-c'")
+        .get() as { retry_profile: string; expires_at: number; reg_nonce: string | null };
+      assert.equal(obDelC.retry_profile, "syncer_reliable");
+      assert.equal(obDelC.expires_at, tCreated + 72 * 3_600_000);
+      assert.equal(obDelC.reg_nonce, null);
+
+      const obWriteA = upgraded
+        .prepare("SELECT retry_profile, expires_at FROM outbox_notice WHERE id = 'ob-write-a'")
+        .get() as { retry_profile: string; expires_at: number };
+      assert.equal(obWriteA.retry_profile, "default", "best-effort #repoWrite must remain on default profile");
+      assert.equal(obWriteA.expires_at, tCreated + 60_000);
+    } finally {
+      upgraded.close();
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

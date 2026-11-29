@@ -8,7 +8,7 @@ import { actionsBlock, button, sectionBlock } from "@flock/client/blocks";
 import { createEngine } from "@flock/client/engine";
 import { nodeTransport } from "@flock/client/node/transport";
 import { ECHO_BOT_COMMANDS, startEchoBot } from "@flock/echo-bot/echo";
-import { tidNow } from "@flock/protocol/keys";
+import { appInboxUri, parseWorkspaceUri, tidNow } from "@flock/protocol/keys";
 import { SPACE_TYPE } from "@flock/protocol/nsids";
 import { expect } from "@playwright/test";
 import { channelNamed, composer, messageCard, messageCollection, openChannel, postMessage, syncUntil, writeOwnRecords } from "../support/channels-ui";
@@ -46,14 +46,41 @@ async function installAndStartEchoBot(world: AppWorld, owner: Actor, bot: Bot): 
   await expect(page.getByRole("button", { name: "Install app →" })).toBeEnabled({ timeout: 60_000 });
   await page.locator(".app-row").filter({ hasText: "Echo" }).filter({ hasText: "#general (read and write)" }).waitFor({ state: "visible" });
 
+  const general = await channelNamed(world, owner, "general");
+  const parsedWs = parseWorkspaceUri(world.workspaceUri);
+  assert.ok(parsedWs, `Invalid workspace URI: ${world.workspaceUri}`);
+  const inboxSpace = appInboxUri(parsedWs.authorityDid, parsedWs.skey, bot.did);
+
   const engine = createEngine(bot.transport, {
     applyOwnWrites: false,
     operator: { serviceRef: world.operatorServiceRef, endpoint: world.operatorOrigin },
   });
+  const feed = engine.operator!;
+  let botReady = false;
+  let resolveBotReady!: () => void;
+  const botReadyPromise = new Promise<void>((resolve) => {
+    resolveBotReady = resolve;
+  });
+
   const stop = new AbortController();
   const failures: unknown[] = [];
   const running = startEchoBot({
-    engine: { ...engine, operator: engine.operator! },
+    engine: {
+      ...engine,
+      operator: {
+        getChanges: (follow, signal) => {
+          if (
+            !botReady &&
+            follow.some((entry) => entry.space === general.uri) &&
+            follow.some((entry) => entry.space === inboxSpace)
+          ) {
+            botReady = true;
+            resolveBotReady();
+          }
+          return feed.getChanges(follow, signal);
+        },
+      },
+    },
     did: bot.did,
     workspaces: [world.workspaceUri],
     signal: stop.signal,
@@ -64,6 +91,28 @@ async function installAndStartEchoBot(world: AppWorld, owner: Actor, bot: Bot): 
     stop.abort();
     await running.catch(() => undefined);
   });
+
+  // Wait until the bot finishes its initial `deliver = false` baseline for both #general and its app inbox
+  // and enters `getChanges`, so the member's very first message/command can never race the initial baseline.
+  let readyTimer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      botReadyPromise,
+      new Promise<never>((_, reject) => {
+        readyTimer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `The echo bot did not start following #general and its inbox: ${failures.map(String).join("; ")}`,
+              ),
+            ),
+          60_000,
+        );
+      }),
+    ]);
+  } finally {
+    if (readyTimer) clearTimeout(readyTimer);
+  }
 }
 
 async function runSlashCommand(actor: Actor, commandText: string): Promise<void> {

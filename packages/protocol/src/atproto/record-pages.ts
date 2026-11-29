@@ -4,7 +4,7 @@ import type * as ListMembers from "../lexicons/api/types/com/atproto/memberspace
 import type * as ListRecords from "../lexicons/api/types/com/atproto/space/listRecords";
 import type * as ListSpaces from "../lexicons/api/types/com/atproto/space/listSpaces";
 import type * as ListWriters from "../lexicons/api/types/com/atproto/space/listWriters";
-import { isDid, parseAnySpaceRecordUri, parseSpaceUri, spaceRecordUri } from "../keys";
+import { isDid, isTid, parseAnySpaceRecordUri, parseSpaceUri, spaceRecordUri } from "../keys";
 import { validateSpaceTypeKey } from "../registry";
 import { isInvalidCursorError, type AtprotoClient } from "./xrpc";
 
@@ -28,7 +28,6 @@ const MAX_REPO_OP_CID_LENGTH = 256;
 const NSID_PATTERN = /^[a-zA-Z](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?(?:\.[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)+(?:\.[a-zA-Z](?:[a-zA-Z0-9]{0,62})?)$/;
 const RKEY_PATTERN = /^[A-Za-z0-9._~:-]{1,512}$/;
 const TID_BASE32 = "234567abcdefghijklmnopqrstuvwxyz";
-const MIN_PLAUSIBLE_TID_EPOCH_MS = 1_577_836_800_000; // 2020-01-01T00:00:00.000Z
 export const WRITER_CURSOR_MAX_AGE_MS = 72 * 60 * 60 * 1000;
 
 export const WRITER_WRITE_TYPE = "com.atproto.space.defs#repoWrite" as const;
@@ -210,9 +209,9 @@ export function assertBoundedRecordPage(
   if (candidate.records.length === 0 && candidate.cursor) throw new Error("PDS record pagination returned an empty nonterminal page.");
 }
 
-/** Milliseconds since the UNIX epoch encoded by a 13-character ATProto TID, or `null` if not a valid TID. */
+/** Milliseconds since the UNIX epoch encoded by a canonical 13-character ATProto TID, or `null` if not a valid TID. */
 export function tidTimestampMs(tid: string): number | null {
-  if (typeof tid !== "string" || tid.length !== 13) return null;
+  if (!isTid(tid)) return null;
   let value = 0n;
   for (let i = 0; i < 13; i += 1) {
     const index = TID_BASE32.indexOf(tid[i]!);
@@ -348,28 +347,28 @@ export async function listBoundedWriters(
   };
 }
 
-function isWriterCursorStale(input: {
+/**
+ * Canonical 72-hour `#repoRemoved` / `spaceRev` cursor horizon check (Field Guide Ch. 7.2.4).
+ * Returns `true` whenever `sinceListedAt` or `tidTimestampMs(since)` is at or beyond `maxCursorAgeMs` (default 72h),
+ * in the future (`< 0`), or `since` is not a canonical ATProto TID.
+ */
+export function isWriterCursorStale(input: {
   since: string | null;
   sinceListedAt?: number | null;
   now?: number;
   maxCursorAgeMs?: number;
 }): boolean {
-  if (input.since === null) return false;
   const maxAge = input.maxCursorAgeMs ?? WRITER_CURSOR_MAX_AGE_MS;
+  const now = input.now ?? Date.now();
   if (input.sinceListedAt !== undefined && input.sinceListedAt !== null) {
-    const now = input.now ?? Date.now();
-    const age = now - input.sinceListedAt;
-    return age < 0 || age >= maxAge;
+    const listedAge = now - input.sinceListedAt;
+    if (listedAge < 0 || listedAge >= maxAge) return true;
   }
-  if (input.now !== undefined) {
-    const tidMs = tidTimestampMs(input.since);
-    if (tidMs === null) return true;
-    if (tidMs >= MIN_PLAUSIBLE_TID_EPOCH_MS) {
-      const age = input.now - tidMs;
-      return age < 0 || age >= maxAge;
-    }
-  }
-  return false;
+  if (input.since === null) return false;
+  const tidMs = tidTimestampMs(input.since);
+  if (tidMs === null) return true;
+  const tidAge = now - tidMs;
+  return tidAge < 0 || tidAge >= maxAge;
 }
 
 /**

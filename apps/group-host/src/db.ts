@@ -258,6 +258,7 @@ CREATE TABLE IF NOT EXISTS notify_registration (
   token TEXT NOT NULL,
   expires_at INTEGER NOT NULL,
   lapsed_notified INTEGER NOT NULL DEFAULT 0,
+  reg_nonce TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL,
   PRIMARY KEY (space_uri, endpoint, token)
 );
@@ -610,7 +611,11 @@ CREATE TABLE IF NOT EXISTS outbox_notice (
   status TEXT NOT NULL CHECK (status IN ('pending', 'leased', 'delivered', 'abandoned')),
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 5,
+  retry_profile TEXT NOT NULL DEFAULT 'default',
+  row_version INTEGER NOT NULL DEFAULT 1,
   lease_until INTEGER,
+  lease_owner TEXT,
+  reg_nonce TEXT,
   next_attempt_at INTEGER NOT NULL,
   expires_at INTEGER NOT NULL,
   last_error TEXT,
@@ -713,6 +718,7 @@ export function openGroupHostDb(databasePath: string): GroupHostDb {
 
   const initTx = db.transaction(() => {
     db.exec(SCHEMA_SQL);
+    migrateReliableOutboxSchemaSync(db, Date.now());
     db.prepare("INSERT OR IGNORE INTO host_meta (key, value) VALUES ('atgrp_schema_version', ?)").run(
       ATGRP_SCHEMA_VERSION,
     );
@@ -723,6 +729,88 @@ export function openGroupHostDb(databasePath: string): GroupHostDb {
   initTx.immediate();
   migrateLegacySpaceUrisSync(db);
   return db;
+}
+
+const SYNCER_RELIABLE_RETRY_WINDOW_MS = 72 * 60 * 60 * 1000;
+
+/**
+ * Idempotently upgrades existing R15 Group Host databases with `reg_nonce` on `notify_registration`
+ * and `retry_profile` / `row_version` / `lease_owner` / `reg_nonce` on `outbox_notice`, binding
+ * pending legacy lifecycle notices to 72-hour reliable delivery and unlatching stuck `lapsed_notified = 1` rows.
+ */
+export function migrateReliableOutboxSchemaSync(db: GroupHostDb, nowMs = Date.now()): void {
+  const notifyCols = db.prepare("PRAGMA table_info(notify_registration)").all() as Array<{ name: string }>;
+  if (!notifyCols.some((c) => c.name === "reg_nonce")) {
+    db.exec("ALTER TABLE notify_registration ADD COLUMN reg_nonce TEXT NOT NULL DEFAULT ''");
+  }
+
+  const outboxCols = db.prepare("PRAGMA table_info(outbox_notice)").all() as Array<{ name: string }>;
+  if (!outboxCols.some((c) => c.name === "retry_profile")) {
+    db.exec("ALTER TABLE outbox_notice ADD COLUMN retry_profile TEXT NOT NULL DEFAULT 'default'");
+  }
+  if (!outboxCols.some((c) => c.name === "row_version")) {
+    db.exec("ALTER TABLE outbox_notice ADD COLUMN row_version INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!outboxCols.some((c) => c.name === "lease_owner")) {
+    db.exec("ALTER TABLE outbox_notice ADD COLUMN lease_owner TEXT");
+  }
+  if (!outboxCols.some((c) => c.name === "reg_nonce")) {
+    db.exec("ALTER TABLE outbox_notice ADD COLUMN reg_nonce TEXT");
+  }
+
+  // 1. Assign a unique per-row legacy nonce to any pre-upgrade notify_registration row.
+  db.exec(`
+    UPDATE notify_registration
+    SET reg_nonce = 'legacy-' || lower(hex(randomblob(16)))
+    WHERE reg_nonce = ''
+  `);
+
+  // 2. Upgrade pending/leased legacy #registrationExpired and #spaceDeleted outbox rows to 72h syncer_reliable.
+  db.prepare(
+    `UPDATE outbox_notice
+     SET retry_profile = 'syncer_reliable',
+         expires_at = created_at + ?
+     WHERE kind = 'syncer_update'
+       AND status IN ('pending', 'leased')
+       AND retry_profile = 'default'
+       AND (
+         payload_json LIKE '%notifySpaceUpdate#registrationExpired%'
+         OR payload_json LIKE '%notifySpaceUpdate#spaceDeleted%'
+       )`,
+  ).run(SYNCER_RELIABLE_RETRY_WINDOW_MS);
+
+  // Bind upgraded legacy #registrationExpired notices to matching still-lapsed registrations.
+  db.exec(`
+    UPDATE outbox_notice
+    SET reg_nonce = (
+      SELECT nr.reg_nonce
+      FROM notify_registration nr
+      WHERE nr.space_uri = outbox_notice.space_uri
+        AND nr.endpoint = outbox_notice.endpoint
+        AND nr.token = outbox_notice.token
+        AND nr.expires_at <= outbox_notice.created_at
+    )
+    WHERE kind = 'syncer_update'
+      AND status IN ('pending', 'leased')
+      AND reg_nonce IS NULL
+      AND payload_json LIKE '%notifySpaceUpdate#registrationExpired%'
+  `);
+
+  // 3. Unlatch pre-upgrade lapsed_notified = 1 rows that no longer have a pending/leased outbox notice.
+  db.prepare(
+    `UPDATE notify_registration
+     SET lapsed_notified = 0
+     WHERE lapsed_notified = 1
+       AND expires_at <= ?
+       AND NOT EXISTS (
+         SELECT 1 FROM outbox_notice o
+         WHERE o.kind = 'syncer_update'
+           AND o.status IN ('pending', 'leased')
+           AND o.space_uri = notify_registration.space_uri
+           AND o.endpoint = notify_registration.endpoint
+           AND o.token = notify_registration.token
+       )`,
+  ).run(nowMs);
 }
 
 const LEGACY_SPACE_URI_COLUMNS: ReadonlyArray<readonly [table: string, column: string]> = [

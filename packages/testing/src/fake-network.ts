@@ -367,6 +367,7 @@ export class FakeNetwork {
   private readonly pendingDeliveries = new Set<Promise<void>>();
   private tokenCounter = 0;
   private revCounter = 0;
+  private lastRevUs = 0;
   /** Spaces whose writes reach `listWriters` only on `flushListing`, so a reported revision lags the host. */
   private readonly lagging = new Set<string>();
   private readonly pendingListing = new Map<string, Array<{ did: string; repoRev: string }>>();
@@ -4116,7 +4117,9 @@ export class FakeNetwork {
   }
 
   private nextRev(): string {
-    return fakeTid(++this.revCounter);
+    const nowUs = Math.max(this.now() * 1000, this.lastRevUs + 1);
+    this.lastRevUs = nowUs;
+    return tidFromMicros(nowUs);
   }
 
   private currentlyAuthorizedSyncWriter(space: FakeSpace, did: string): boolean {
@@ -10835,6 +10838,17 @@ function fakeTid(counter: number): string {
     rest = Math.floor(rest / 32);
   }
   return tid;
+}
+
+/** Canonical clock-derived 13-character ATProto TID encoding `micros` (53-bit µs timestamp + 10-bit clockId 0). */
+function tidFromMicros(micros: number): string {
+  let value = BigInt(micros) << 10n;
+  const chars = Array<string>(13);
+  for (let i = 12; i >= 0; i -= 1) {
+    chars[i] = TID_ALPHABET[Number(value & 31n)]!;
+    value >>= 5n;
+  }
+  return chars.join("");
 }
 
 function errorResponse(error: FakeXrpcError): Response {

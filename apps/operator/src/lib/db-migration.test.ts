@@ -56,7 +56,21 @@ test("legacy notice and registration tables migrate cleanly, resetting tokenless
 
   assert.deepEqual(
     columns("notification_registration"),
-    ["service_ref", "space_uri", "expires_at", "workspace_uri", "token", "renew_at", "last_space_rev", "generation"],
+    [
+      "service_ref",
+      "space_uri",
+      "expires_at",
+      "workspace_uri",
+      "token",
+      "renew_at",
+      "last_space_rev",
+      "generation",
+      "last_activity_at",
+      "dormant_at",
+      "ttl_ms",
+      "renew_lease_owner",
+      "renew_lease_until",
+    ],
   );
   const migratedRow = db
     .prepare("SELECT expires_at, token, renew_at, last_space_rev, generation FROM notification_registration WHERE space_uri = ?")

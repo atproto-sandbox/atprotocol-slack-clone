@@ -3211,7 +3211,9 @@ export async function startGroupHostServer(overrides: Partial<GroupHostConfig> =
   const actualUrl = services.config.publicUrl;
 
   const flushBackgroundWork = async () => {
+    await services.repoStore.drainInFlightOutboxFlushes().catch(() => undefined);
     await services.repoStore.flushOutboxNotices().catch(() => undefined);
+    await services.repoStore.drainInFlightOutboxFlushes().catch(() => undefined);
     await services.migration.sweepExpiredPreparedMigrationLeases().catch(() => undefined);
     await services.migration.sweepExpiredMigrationSessions().catch(() => undefined);
     try {
