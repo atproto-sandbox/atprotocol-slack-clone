@@ -14,7 +14,7 @@ Flock combines a **stateless Next.js browser app** (`apps/web`), a **reference A
 - **Member-owned content:** Messages, reactions, Tasks operations, private-channel join requests, and bilateral `org.atgrp.confirmation/self` records live in **each member's personal PDS repo**; Group Host stores `<groupDid>`-authored governance/directory/label records and tracks authorized space writers (`space_writer`), never copying member message repos.
 - **Sovereign Direct Messages (`new.flock.dm.*`):** Hosted strictly on participants' personal PDSes using `com.atproto.memberspace.policy`. Neither Group Host nor Operator ever holds DM scopes or stores DM rows in SQLite.
 
-**Status:** alpha, pinned to `@atproto` Spaces [PR #5187](https://github.com/bluesky-social/atproto/pull/5187) (`f839c47e6523a1a7adb367ef70513a3c6688c38b`, snapshot `0.0.0-spaces-alpha-20261124235736` + `@atproto/star@0.0.1` + `strict-credential-expiry.patch`) and `atmospheregroups.org/spec` (`0885261c9cd1af80e89908571f926c2d0c71771f`).
+**Status:** beta, pinned to merged `@atproto` Spaces [PR #6031](https://github.com/bluesky-social/atproto/pull/6031) (`main` commit `fd0f815af7cbbd4db21301449e1036ae70e2c2ce`, graduated `@atproto/space@0.1.0` / `@atproto/star@0.1.0` / `@atproto/oauth-scopes@0.6.0` + `strict-credential-expiry.patch`) and `atmospheregroups.org/spec` (`0885261c9cd1af80e89908571f926c2d0c71771f`).
 
 ---
 
@@ -180,9 +180,9 @@ All `104` upstream-vendored schemas (`32` `org.atgrp.*` + `72` `com.atproto.*`) 
 
 ## Local development (short path)
 
-1. Set up the pinned `@atproto` checkout (`../atproto-spaces-r14` @ `f839c47e` + `strict-credential-expiry.patch`) per [`docs/protocol/atproto-spaces-pin.md`](protocol/atproto-spaces-pin.md).
+1. Set up the pinned `@atproto` checkout (`../atproto-spaces-r16` @ `fd0f815af7` + `strict-credential-expiry.patch`) per [`docs/protocol/atproto-spaces-pin.md`](protocol/atproto-spaces-pin.md).
 2. `corepack pnpm install --frozen-lockfile && corepack pnpm build`
-3. `ATPROTO_PINNED_CHECKOUT=../atproto-spaces-r14 corepack pnpm playground`
+3. `ATPROTO_PINNED_CHECKOUT=../atproto-spaces-r16 corepack pnpm playground`
 
 Playground starts two personal PDSes, an Atmosphere Groups Group Host, a PLC directory, Operator, and Next.js, printing four personal DIDs with password `playground-pass`.
 
@@ -206,4 +206,4 @@ In R12, adding or removing a member required `O(spaces)` `com.atproto.memberspac
 Because member messages live in signed, LtHash-verified writer repos on personal PDSes (and `<groupDid>` space repos are also LtHash-verified by readers), omitting a record on the wire would break cryptographic repo verification. Publishing `com.atproto.label.record` (`val: "!takedown"`) lets every compliant syncer/client (`packages/protocol/src/moderation.ts`) verify the repo integrity first and withhold taken-down content identically.
 
 ### Why must `pnpm verify:lexicons` pass before launching against public ATProto PDSes?
-On pinned ATProto PDSes, `OAuthProvider.authorize()` calls `lexiconManager.getSpacesFromScope()`, which resolves every non-wildcard `space:<nsid>` token via `_lexicon.<authority>` DNS TXT → XRPC `com.atproto.lexicon.schema`. In local/CI tests, `publishAppLexicons` seeds `TestNetworkNoAppView`'s local `lexiconAuthority`; in production, `_lexicon.atgrp.org`, `_lexicon.mod.atgrp.org`, and `_lexicon.*.flock.new` must be live in public DNS before public PDS users can authorize `memberGrantScopes` or `appGrantScopes`.
+On pinned ATProto PDSes, `OAuthProvider.authorize()` calls `lexiconManager.getSpacesFromPermissions()`, which requires resolving every bare (no `collection=...`) non-wildcard `space:<nsid>` token via `_lexicon.<authority>` DNS TXT → XRPC `com.atproto.lexicon.schema` (and looks up named-collection spaces for display). In local/CI tests, `publishAppLexicons` seeds `TestNetworkNoAppView`'s local `lexiconAuthority`; in production, `_lexicon.atgrp.org`, `_lexicon.mod.atgrp.org`, and `_lexicon.*.flock.new` must be live in public DNS before public PDS users can authorize `memberGrantScopes` or `appGrantScopes`.

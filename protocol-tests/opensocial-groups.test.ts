@@ -17,6 +17,7 @@ import {
   type NodeSavedSession,
   type NodeSavedState,
 } from "@atproto/oauth-client-node";
+import { SpacePermission } from "@atproto/oauth-scopes";
 import { createServiceJwt } from "@atproto/xrpc-server";
 import { didForCreateOp, formatAtprotoOp, signOperation } from "@did-plc/lib";
 import { AppAccessLostError, publishAppDeclaration } from "@flock/client/app-runtime";
@@ -419,7 +420,7 @@ test("OpenSocial atmospheric groups real-network acceptance suite (Gate 5a)", { 
         const carol = await nextActor("oauthcarol", 0);
         const dan = await nextActor("oauthdan", 1);
 
-        // 1a. Positive & negative real-personal-PDS `OAuthProvider.authorize()` `lexiconManager.getSpacesFromScope` checks
+        // 1a. Positive & negative real-personal-PDS `OAuthProvider.authorize()` `lexiconManager.getSpacesFromPermissions` checks
         const memberScopeStr = memberGrantScopes(pds.serviceRef).join(" ");
         const appScopeStr = appGrantScopes(pds.serviceRef).join(" ");
 
@@ -428,7 +429,11 @@ test("OpenSocial atmospheric groups real-network acceptance suite (Gate 5a)", { 
           [bob, appScopeStr],
         ] as const) {
           const provider = actor.pds.ctx.oauthProvider!;
-          const resolvedSpaces = await provider.lexiconManager.getSpacesFromScope(fullScope);
+          const spacePermissions = fullScope
+            .split(" ")
+            .map((token) => SpacePermission.fromString(token))
+            .filter((perm): perm is SpacePermission => perm !== null);
+          const resolvedSpaces = await provider.lexiconManager.getSpacesFromPermissions(spacePermissions);
           assert.ok(resolvedSpaces.has(ATGRP_SPACE_TYPE.meta));
           assert.ok(resolvedSpaces.has(ATGRP_SPACE_TYPE.members));
           if (fullScope === memberScopeStr) {
@@ -496,7 +501,7 @@ test("OpenSocial atmospheric groups real-network acceptance suite (Gate 5a)", { 
               err instanceof Error &&
               (/Unable to retrieve space declarations|Lexicon|scope|invalid/i.test(err.message) ||
                 /org\.atgrp\.unpublished/i.test(String((err as { cause?: unknown }).cause))),
-            "Unpublished space NSID must fail OAuthProvider.authorize() getSpacesFromScope()",
+            "Unpublished space NSID must fail OAuthProvider.authorize() getSpacesFromPermissions()",
           );
         }
 

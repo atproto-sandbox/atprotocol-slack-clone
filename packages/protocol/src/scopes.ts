@@ -442,8 +442,8 @@ export function expandPolicyGrantScopes(
     }
     const declaredCols = SPACE_DECLARED_COLLECTIONS[target.spaceType] ?? (["*"] as const);
     const pinned = new SpacePermission(
-      target.spaceType as NsidString,
       target.groupDid as DidString,
+      target.spaceType as NsidString,
       target.skey as RecordKeyString,
       sp.collection,
       sp.action,
@@ -639,8 +639,8 @@ function atomizeIncludePermission(normalizedToken: string, groupDid: string): st
       if (action === "read" || action === "read_self") {
         atoms.push(
           new SpacePermission(
-            resolved.spaceType,
             resolved.authority,
+            resolved.spaceType,
             resolved.skey,
             undefined,
             [action],
@@ -651,8 +651,8 @@ function atomizeIncludePermission(normalizedToken: string, groupDid: string): st
         for (const col of resolved.collection) {
           atoms.push(
             new SpacePermission(
-              resolved.spaceType,
               resolved.authority,
+              resolved.spaceType,
               resolved.skey,
               [col],
               [action],

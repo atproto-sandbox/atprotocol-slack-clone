@@ -11,7 +11,7 @@
 | Group Host (`apps/group-host`) | Node.js 22, Express, `@atproto/xrpc-server`, `@atproto/repo`, `@atproto/space`, `@atproto/star`, `@atproto/oauth-scopes`, `@did-plc/lib`, `better-sqlite3` (`46` tables) |
 | Operator (`apps/operator`) | Node.js 22, Express, `@atproto/xrpc-server`, `@atproto/oauth-client-node`, Kysely + `better-sqlite3` |
 | Apps (`apps/echo-bot`, `apps/webhooks`) | Node.js 22, `@flock/client` (`@flock/client/node/*`) |
-| Testing & Verification | `node:test`, Playwright, Cucumber BDD (`features/*.feature`), `FakeNetwork` (`@flock/testing`), pinned `@atproto` Spaces (`f839c47e`) & Atmosphere Groups (`0885261c`) |
+| Testing & Verification | `node:test`, Playwright, Cucumber BDD (`features/*.feature`), `FakeNetwork` (`@flock/testing`), pinned `@atproto` Spaces (`fd0f815af7`) & Atmosphere Groups (`0885261c`) |
 
 ## System boundaries
 
@@ -121,7 +121,7 @@ packages/                 Shared libraries. `protocol` and `client` (outside `cl
     src/extensions.ts, src/entity-merge.ts, src/bounded-json.ts, src/map-limited.ts
                              Declarative extension catalog (`tasks`), causal DAG/HLC/OR-Set merge (`entity-merge.ts`,
                               lint-isolated to Tasks + `independent-tasks`), bounded JSON reader, fixed-concurrency fan-out.
-    src/lexicons/api/        Generated XRPC schema dict & types (`ATPROTO_PIN_CHECKOUT=../atproto-spaces-r14 pnpm codegen:lex`).
+    src/lexicons/api/        Generated XRPC schema dict & types (`ATPROTO_PIN_CHECKOUT=../atproto-spaces-r16 pnpm codegen:lex`).
     src/atproto/             Isomorphic space protocol helpers: `xrpc.ts`, `space-key.ts`, `space-policy.ts`, `kem-key.ts`,
                               `repo-failure.ts`, `space-credential-core.ts` (`authorizeSpaceSync`, RFC 9421 credential PoP,
                               HPKE KEM-MAC verification, `fetchVerifiedRepoStar`), `record-pages.ts`, `valid-channel-messages.ts`.

@@ -1,49 +1,49 @@
 # atproto Spaces & Atmosphere Groups (`org.atgrp.*`) Protocol Pins and Conformance
 
-Status: **R15 pinned & aligned — `@atproto` Spaces `f839c47e6523a1a7adb367ef70513a3c6688c38b` (`0.0.0-spaces-alpha-20261124235736` + `@atproto/star@0.0.1` + `@atproto/lex-{cbor,data}@0.1.11` + `strict-credential-expiry.patch`) and `atmospheregroups.org/spec` `0885261c9cd1af80e89908571f926c2d0c71771f`**  
-Verified: 2026-11-27 (R15 Atmosphere Groups `org.atgrp.*` beta migration; prior pins `8df0cc82`, `6747610566`, `5d88b414`, `619c6e85`, `5b95b2f2`, `787a730f`)
+Status: **R16 pinned & graduated — `@atproto` Spaces `fd0f815af7cbbd4db21301449e1036ae70e2c2ce` (`bluesky-social/atproto` `main`, merged PR #6031 + `Version packages (#6083)`, graduated `@atproto/space@0.1.0`, `@atproto/car@0.1.0`, `@atproto/star@0.1.0`, `@atproto/oauth-scopes@0.6.0`, `@atproto/syntax@0.8.0`, `@atproto/crypto@0.5.9`, `@atproto/repo@0.12.0`, `@atproto/lexicon@0.7.23`, `@atproto/xrpc@0.8.22`, `@atproto/xrpc-server@0.13.20`, `@atproto/did@0.5.7`, `@atproto/common@0.8.15` + `strict-credential-expiry.patch`) and `atmospheregroups.org/spec` `0885261c9cd1af80e89908571f926c2d0c71771f`**  
+Verified: 2026-11-30 (R16 graduated `@atproto` Spaces `main` upgrade; prior pins `f839c47e`, `8df0cc82`, `6747610566`, `5d88b414`, `619c6e85`, `5b95b2f2`, `787a730f`)
 
 ## Pinned upstream sources
 
 | Component | Pin & Verification Gate |
 |---|---|
-| **`@atproto` Spaces PR / Commit** | `bluesky-social/atproto` `permissioned-data`, PR [#5187](https://github.com/bluesky-social/atproto/pull/5187), commit `f839c47e6523a1a7adb367ef70513a3c6688c38b` (`../atproto-spaces-r14`) |
-| **Strict credential-expiry overlay** | [`protocol-tests/atproto/strict-credential-expiry.patch`](../../protocol-tests/atproto/strict-credential-expiry.patch), SHA-256 `a92f94fd95fd44f445b8de7f0c4f158352f8f578ce020942d10dee3e781f3cf7` (`packages/space/src/credential.ts` + `packages/space/src/credential.test.ts`). Note: `apps/group-host` (`verifyGroupSpaceCredential`) and `apps/operator` (`security.ts`) also enforce explicit zero-skew `Math.floor(Date.now() / 1000) >= payload.exp` in TypeScript because npm `@atproto/space` in `node_modules` is unpatched |
-| **Cryptographic checkout preflight** | [`scripts/verify-pinned-checkout.mjs`](../../scripts/verify-pinned-checkout.mjs) (tested in `packages/protocol/src/pin-digest.test.ts`), invoked **unconditionally** by `scripts/codegen-lex.mjs` and `protocol-tests/support/pds-network.ts`: verifies `HEAD === f839c47e6523a1a7adb367ef70513a3c6688c38b`, base Git object SHA-256s, exact `git status --porcelain` & `git diff` SHA-256 (`a92f94fd...`), `pnpm-lock.yaml` & compiled entrypoint SHA-256s, and a reproducible `19,251`-file `packages/**/dist/**` manifest (`18275cb74339aaefc232cc085d9b201fd5a04f6e4481e64ec714261473592439`) |
+| **`@atproto` Spaces PR / Commit** | `bluesky-social/atproto` `main`, merged PR [#6031](https://github.com/bluesky-social/atproto/pull/6031) (`209184efa7`) + `Version packages (#6083)` commit `fd0f815af7cbbd4db21301449e1036ae70e2c2ce` (`../atproto-spaces-r16`, `@atproto/pds@0.6.0`) |
+| **Strict credential-expiry overlay** | [`protocol-tests/atproto/strict-credential-expiry.patch`](../../protocol-tests/atproto/strict-credential-expiry.patch), SHA-256 `a92f94fd95fd44f445b8de7f0c4f158352f8f578ce020942d10dee3e781f3cf7` (`packages/space/src/credential.ts` + `packages/space/src/credential.test.ts`). Note: `apps/group-host` (`verifyGroupSpaceCredential`) and `apps/operator` (`security.ts`) also enforce explicit zero-skew `Math.floor(Date.now() / 1000) >= payload.exp` in TypeScript because npm `@atproto/space@0.1.0` in `node_modules` is unpatched |
+| **Cryptographic checkout preflight** | [`scripts/verify-pinned-checkout.mjs`](../../scripts/verify-pinned-checkout.mjs) (tested in `packages/protocol/src/pin-digest.test.ts`), invoked **unconditionally** by `scripts/codegen-lex.mjs` and `protocol-tests/support/pds-network.ts`: verifies `HEAD === fd0f815af7cbbd4db21301449e1036ae70e2c2ce`, base Git object SHA-256s, exact `git status --porcelain` & `git diff` SHA-256 (`a92f94fd...`), `pnpm-lock.yaml` & compiled entrypoint SHA-256s, and a reproducible `19,409`-file `packages/**/dist/**` manifest (`7d10dfc8c40374bfcaf5b495a63921d5fd586bdea1512354406c169fc3f1dcac`) |
 | **Atmosphere Groups specification** | [`https://tangled.org/atmospheregroups.org/spec`](https://tangled.org/atmospheregroups.org/spec) @ commit `0885261c9cd1af80e89908571f926c2d0c71771f` (Atmosphere Groups beta). All `32` `org.atgrp.*` JSON lexicons + all `72` `com.atproto.*` JSON lexicons (`104` upstream files total, alongside `37` `new.flock.*` files = `141` total lexicons) are SHA-256-locked and validated in [`packages/protocol/src/opensocial-lexicons.test.ts`](../../packages/protocol/src/opensocial-lexicons.test.ts) |
-| **App `@atproto/*` alpha packages** | `@atproto/{space,crypto,lexicon,xrpc,xrpc-server,repo,car,oauth-scopes,did,common,syntax}@0.0.0-spaces-alpha-20261124235736` (snapshot from `1f510f8e36`), plus graduated `@atproto/star@0.0.1` and `@atproto/lex-{cbor,data}@0.1.11`, listed in `pnpm-workspace.yaml` `minimumReleaseAgeExclude` (exact internal alpha deps eliminate `overrides` and upstream `SpaceCollectionParam` eliminates the former `@atproto/oauth-scopes` patch) |
+| **App `@atproto/*` graduated packages** | Graduated non-alpha releases from `fd0f815af7`: `@atproto/space@0.1.0`, `@atproto/car@0.1.0`, `@atproto/star@0.1.0`, `@atproto/oauth-scopes@0.6.0`, `@atproto/syntax@0.8.0`, `@atproto/crypto@0.5.9`, `@atproto/repo@0.12.0`, `@atproto/lexicon@0.7.23`, `@atproto/xrpc@0.8.22`, `@atproto/xrpc-server@0.13.20`, `@atproto/did@0.5.7`, `@atproto/common@0.8.15`, plus `@atproto/lex-{cbor,data}@0.1.11` (zero `0.0.0-spaces-alpha-*` packages in `pnpm-lock.yaml`). Watch item: upcoming upstream PR [`bluesky-social/atproto#6086`](https://github.com/bluesky-social/atproto/pull/6086) (`pds: require OAuth on space endpoints`) |
 
 ### Production deployment prerequisites
 
 1. **Public HTTPS origins (`L7`):** Upstream `authorizeSpaceSync` and `SpaceNotifications` deliver `confirmRegistration` and `notifySpaceUpdate` via `ctx.safeClient(endpoint)` (SSRF protection active outside `devMode: true, disableSsrfProtection: true`). Production `APP_URL`, `OPERATOR_URL`, and `GROUP_HOST_URL` must be publicly routable HTTPS origins.
-2. **Mandatory public Lexicon DNS + XRPC publication (`pnpm verify:lexicons`):** On pinned personal PDSes, `OAuthProvider.authorize()` calls `lexiconManager.getSpacesFromScope()`, resolving **every non-wildcard `space:<spaceType>` NSID** (`org.atgrp.{meta,members,inbox}` and `new.flock.*`) via `_lexicon.<authority>` DNS TXT → `com.atproto.lexicon.schema`. Run `corepack pnpm verify:lexicons` (`scripts/verify-public-lexicons.mjs`) as a mandatory fail-closed gate before serving public ATProto PDSes (`docs/operations.md`).
+2. **Mandatory public Lexicon DNS + XRPC publication (`pnpm verify:lexicons`):** On pinned personal PDSes, `OAuthProvider.authorize()` calls `lexiconManager.getSpacesFromPermissions()`, resolving **every bare (no `collection=...`) non-wildcard `space:<spaceType>` NSID** (`org.atgrp.{meta,members,inbox}` and `new.flock.*`, where `members` is bare via `action=read_self`/`action=read`) via `_lexicon.<authority>` DNS TXT → `com.atproto.lexicon.schema` (and looking up named-collection spaces for consent display). Run `corepack pnpm verify:lexicons` (`scripts/verify-public-lexicons.mjs`) as a mandatory fail-closed gate before serving public ATProto PDSes (`docs/operations.md`).
 
 ---
 
-## Reproducing the pinned `@atproto` checkout (`../atproto-spaces-r14`)
+## Reproducing the pinned `@atproto` checkout (`../atproto-spaces-r16`)
 
-Upstream `f839c47e` uses `pnpm@12.16.1` and declares `devEngines.runtime` `^22.23.4 || ^24.22.1 || ^26.12.1`. On hosts with Node `22.17.0` + `/opt/homebrew/bin/node` (`>= 24.2`), run `oauth-provider-ui` `prebuild` once under Node `>= 24.2` (for Lingui `import.meta.main`), then build native addons (`better-sqlite3`, `@swc/core`, `sharp`) and `@atproto/{dev-env,space,star,lex-cli}` under Node `22.x`:
+Upstream `fd0f815af7` uses `pnpm@12.16.1` and declares `devEngines.runtime` `^22.23.4 || ^24.22.1 || ^26.12.1`. On hosts with Node `22.17.0` + `/opt/homebrew/bin/node` (`>= 24.2`), run `oauth-provider-ui` `prebuild` once under Node `>= 24.2` (for Lingui `import.meta.main`), then build native addons (`better-sqlite3`, `@swc/core`, `sharp`) and `@atproto/{dev-env,space,star,lex-cli}` under Node `22.x`:
 
 ```sh
-git clone --filter=blob:none --no-checkout https://github.com/bluesky-social/atproto.git atproto-spaces-r14
-git -C atproto-spaces-r14 fetch --depth=1 origin f839c47e6523a1a7adb367ef70513a3c6688c38b
-git -C atproto-spaces-r14 checkout --detach f839c47e6523a1a7adb367ef70513a3c6688c38b
-cd atproto-spaces-r14
+git clone --filter=blob:none --no-checkout https://github.com/bluesky-social/atproto.git atproto-spaces-r16
+git -C atproto-spaces-r16 fetch --depth=1 origin fd0f815af7cbbd4db21301449e1036ae70e2c2ce
+git -C atproto-spaces-r16 checkout --detach fd0f815af7cbbd4db21301449e1036ae70e2c2ce
+cd atproto-spaces-r16
 shasum -a 256 /path/to/atproto-slack-clone/protocol-tests/atproto/strict-credential-expiry.patch
 git apply /path/to/atproto-slack-clone/protocol-tests/atproto/strict-credential-expiry.patch
-PUPPETEER_SKIP_DOWNLOAD=true pnpm --runtime-on-fail=ignore install --frozen-lockfile
-pnpm --runtime-on-fail=ignore run build:tooling
+PUPPETEER_SKIP_DOWNLOAD=true npm_config_runtime_on_fail=ignore pnpm install --frozen-lockfile
+npm_config_runtime_on_fail=ignore pnpm run build:tooling
 # Run oauth-provider-ui prebuild with Node >= 24.2 if building on Node 22.17:
-pnpm --runtime-on-fail=ignore --filter @atproto/oauth-provider-ui prebuild
-pnpm --runtime-on-fail=ignore --filter @atproto/dev-env... --filter @atproto/space --filter @atproto/star prebuild
-pnpm --runtime-on-fail=ignore --filter @atproto/dev-env... --filter @atproto/space --filter @atproto/star --filter @atproto/lex-cli build
-pnpm --runtime-on-fail=ignore --filter @atproto/space test
+PATH="/opt/homebrew/bin:$PATH" npm_config_runtime_on_fail=ignore pnpm --filter @atproto/oauth-provider-ui prebuild
+npm_config_runtime_on_fail=ignore pnpm --filter @atproto/dev-env... --filter @atproto/space --filter @atproto/star prebuild
+npm_config_runtime_on_fail=ignore pnpm --filter @atproto/dev-env... --filter @atproto/space --filter @atproto/star --filter @atproto/lex-cli build
+npm_config_runtime_on_fail=ignore pnpm --filter @atproto/space test
 ```
 
 Verify the resulting checkout cryptographically from this repository:
 
 ```sh
-ATPROTO_PIN_CHECKOUT=../atproto-spaces-r14 node scripts/verify-pinned-checkout.mjs
+ATPROTO_PIN_CHECKOUT=../atproto-spaces-r16 node scripts/verify-pinned-checkout.mjs
 ```
 
 ---
@@ -74,7 +74,7 @@ Selected worked fixtures and edge cases from *AT Protocol Spaces: A Field Guide*
 
 ---
 
-## API & authorization mapping (R15 Atmosphere Groups `org.atgrp.*` + `f839c47e` Spaces)
+## API & authorization mapping (R15 Atmosphere Groups `org.atgrp.*` + `fd0f815af7` Spaces)
 
 | Capability | Group Workspaces (`apps/group-host` — `org.atgrp.policy`) | Sovereign DMs & Personal `inbox/self` (`TestPds` — `com.atproto.memberspace.policy`) |
 |---|---|---|
@@ -145,8 +145,9 @@ Protocol-level record keys validate against `@atproto/syntax` `isValidRecordKey`
 
 ---
 
-## Historical Pin Log (`0885261c` R15, `f839c47e` R14, `6747610566` R12–R13, `5d88b414`, `619c6e85`, `5b95b2f2`, `787a730f` — preserved for reference)
+## Historical Pin Log (`fd0f815af7` R16, `0885261c` R15, `f839c47e` R14, `6747610566` R12–R13, `5d88b414`, `619c6e85`, `5b95b2f2`, `787a730f` — preserved for reference)
 
+- **R16 (`fd0f815af7`, 2026-11-30):** Upgraded off the pre-merge `0.0.0-spaces-alpha-20261124235736` snapshot (`#5187` @ `f839c47e`) to merged `bluesky-social/atproto` `main` (PR `#6031` / `209184efa7` + `Version packages (#6083)` `fd0f815af7`) and graduated npm packages (`@atproto/space@0.1.0`, `@atproto/car@0.1.0`, `@atproto/star@0.1.0`, `@atproto/oauth-scopes@0.6.0`, `@atproto/syntax@0.8.0`, `@atproto/crypto@0.5.9`, `@atproto/repo@0.12.0`, `@atproto/lexicon@0.7.23`, `@atproto/xrpc@0.8.22`, `@atproto/xrpc-server@0.13.20`, `@atproto/did@0.5.7`, `@atproto/common@0.8.15`), updated `new SpacePermission(authority, spaceType, ...)` constructor argument order in `packages/protocol/src/scopes.ts`, replaced removed `@atproto/syntax` `fromLegacySpaceUri` with `isSpaceAtUriString` in `packages/protocol/src/keys.ts`, and synced the `com.atproto.space.{defs,notifyRepoUpdate}` lexicon doc descriptions.
 - **R15 (`0885261c`, 2026-11-27):** Migrated all group namespaces, records, permission sets, and moderation XRPCs from `opensocial.group/proposal@8df0cc82` (`group.opensocial.*`) to **Atmosphere Groups beta** (`atmospheregroups.org/spec@0885261c`, `org.atgrp.*` + `org.atgrp.mod.*`), adding `org.atgrp.about`/`config` split, `rule`/`labeler` under `members/self`, `org.atgrp.inbox/self`, `org.atgrp.confirmation/self`, `permissions`/`canAssign`, `org.atgrp.mod.{submitAppeal,querySelfHistory}` appeals & self-history across Group Host/Web/Desk, `new.flock.group.abortMigration`, and clean-cutover schema upgrades (`GROUP_HOST_SCHEMA_VERSION = 2`, `ATGRP_MIGRATION = 6`, IndexedDB `v5`/`v2`/`v3`).
 
 - **R14 (`f839c47e`, 2026-11-24):** Migrated all space & space-record URIs from `at://<did>/space/<spaceType>/<skey>` to canonical `at:space/<did>/<spaceType>/<skey>` (PR #6010 / `proposals#146`), upgraded npm dependencies to `0.0.0-spaces-alpha-20261124235736` (+ `@atproto/star@0.0.1`, `@atproto/lex-{cbor,data}@0.1.11`), dropped the former `@atproto/oauth-scopes` patch and `pnpm-workspace.yaml` overrides, and added idempotent URI migrations for Group Host SQLite, Operator SQLite (`SPACE_URI_MIGRATION = 5`), IndexedDB (`v4` / Desk lifecycle `v2`), and `HooksStore`.

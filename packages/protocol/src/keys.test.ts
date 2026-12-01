@@ -281,4 +281,25 @@ test("at:space/ URIs round-trip strictly for space refs and space records, suppo
   );
   assert.equal(normalizeLegacySpaceUri(sp), sp);
   assert.equal(normalizeLegacySpaceUri("at://did:plc:owner/app.bsky.feed.post/2222222222222"), "at://did:plc:owner/app.bsky.feed.post/2222222222222");
+  // Defensive passthrough: handles, queries, trailing slashes, and malformed DIDs are not rewritten into invalid at:space URIs
+  assert.equal(
+    normalizeLegacySpaceUri("at://alice.bsky.social/space/new.flock.workspace/self"),
+    "at://alice.bsky.social/space/new.flock.workspace/self",
+  );
+  assert.equal(
+    normalizeLegacySpaceUri("at://did:plc:owner/space/new.flock.workspace/self?foo=bar"),
+    "at://did:plc:owner/space/new.flock.workspace/self?foo=bar",
+  );
+  assert.equal(
+    normalizeLegacySpaceUri("at://did:plc:owner/space/new.flock.workspace/self/"),
+    "at://did:plc:owner/space/new.flock.workspace/self/",
+  );
+  assert.equal(
+    normalizeLegacySpaceUri("at://did:bad!/space/new.flock.workspace/self"),
+    "at://did:bad!/space/new.flock.workspace/self",
+  );
+  assert.equal(
+    normalizeLegacySpaceUri("at://did:plc:owner/space/new.flock.workspace/self#/section"),
+    "at:space/did:plc:owner/new.flock.workspace/self#/section",
+  );
 });

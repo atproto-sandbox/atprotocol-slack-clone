@@ -7,7 +7,7 @@ description: Keep this app aligned with the upstream atproto permissioned-data s
 
 Three sources matter, in this order for "what the protocol is":
 
-1. **The pinned PDS** (`bluesky-social/atproto` PR #5187, a draft): what the alpha actually does. The app speaks exactly one pinned commit and its tests run against a standalone checkout of it.
+1. **The pinned PDS** (`bluesky-social/atproto` `main`, where Spaces merged in PR `#6031`): what the pinned PDS actually does. The app speaks exactly one pinned commit and its tests run against a standalone checkout of it.
 2. **The spec** (`bluesky-social/proposals`, `0016-permissioned-data/README.md`): what upstream says it intends. It can run ahead of or behind the PDS.
 3. **The app**: this repo.
 
@@ -25,18 +25,17 @@ Where the spec and the pinned PDS disagree, the app follows the pinned PDS, and 
 Read the recorded pins from the pin note, then compare them with upstream:
 
 ```sh
-grep -nE "Proposal 0016|PDS implementation|App dependencies" docs/protocol/atproto-spaces-pin.md
+grep -nE "Status:|PR / Commit|graduated packages" docs/protocol/atproto-spaces-pin.md
 git ls-remote https://github.com/bluesky-social/proposals.git refs/heads/main
-git ls-remote https://github.com/bluesky-social/atproto.git refs/pull/5187/head refs/heads/permissioned-data
-npm view @atproto/space versions --json | grep spaces-alpha | tail -3
+git ls-remote https://github.com/bluesky-social/atproto.git refs/heads/main
+npm view @atproto/space version && npm view @atproto/oauth-scopes version
 ```
 
 | Signal | Moved means |
 |---|---|
 | Proposal `main` differs from the recorded proposal commit | The spec changed. Clone it next to this repo (`../atproto-proposals`, outside the repo) and run `git diff <recorded>..HEAD -- 0016-permissioned-data`. |
-| PR head differs from the recorded PDS commit | Compare it with the PR head the newest plan records (its "Sources" list, as `d0097360` for the current pin) first; a head that differs from the pin only by a prompt file is already explained there. Otherwise fetch only trees into a scratch directory: `git init -q . && git fetch --depth=1 --filter=blob:none https://github.com/bluesky-social/atproto.git refs/pull/5187/head <recorded>`, then `git diff --stat <recorded> FETCH_HEAD -- lexicons packages/space packages/pds packages/oauth packages/dev-env alpha-migrations` and `git ls-tree --name-only FETCH_HEAD alpha-migrations/`. |
-| A new `alpha-migrations/prompt-*.md` | Read it even when no code moved: the core team publishes the next wave's migration there, and the file can land on the PR head before the code does. A head that differs only by a prompt file is not code drift. |
-| A newer `spaces-alpha` npm snapshot | The packages' `package.json` files pin one snapshot of the `@atproto/*` alpha packages they use (`space`, `crypto`, `lex-data`, `lexicon`, `xrpc-server`, by package), built from the pinned commit; `pnpm-workspace.yaml` also lists it for the transitive ones (release-age exclusions and range overrides). A bump changes every one of them. A newer snapshot belongs to a newer commit, so treat it as PDS drift. |
+| `atproto` `main` differs from the recorded PDS commit | Fetch only trees into a scratch directory: `git init -q . && git fetch --depth=1 --filter=blob:none https://github.com/bluesky-social/atproto.git refs/heads/main <recorded>`, then `git diff --stat <recorded> FETCH_HEAD -- lexicons packages/space packages/pds packages/oauth packages/dev-env packages/syntax packages/star`. |
+| A newer graduated `@atproto/*` release on npm | The workspace `package.json` files pin the graduated `@atproto/*` releases (`space`, `car`, `star`, `oauth-scopes`, `syntax`, `crypto`, `repo`, `lexicon`, `xrpc`, `xrpc-server`, `did`, `common`) matching the pinned `main` release commit; `pnpm-workspace.yaml` `minimumReleaseAgeExclude` covers any fresh releases. A new release touching spaces packages belongs to a newer `main` commit, so treat it as PDS drift. |
 
 Nothing moved: say so with the three values and the date, and stop (do not edit the pin note's "Verified" line; that line means the test suites were run). Something moved: continue.
 

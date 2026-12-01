@@ -5,6 +5,7 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import test from "node:test";
+import { SpacePermission } from "@atproto/oauth-scopes";
 import { isAccessLost, SPACE_CREDENTIAL_LIFETIME_MS } from "@flock/protocol/atproto/space-credential-core";
 import { channelRoleKey, groupMembersUri } from "@flock/protocol/keys";
 import { ATGRP_COLLECTION, ATGRP_POLICY, ATGRP_SPACE_TYPE, COLLECTION, SPACE_TYPE } from "@flock/protocol/nsids";
@@ -45,25 +46,34 @@ test("app acceptance across two real PDS hosts, OpenSocial Group Host, and journ
     await resolver.get(ATGRP_SPACE_TYPE.members);
 
     const fixtureLexiconManager = (pds.hosts[1].ctx.oauthProvider as unknown as {
-      lexiconManager: { getSpacesFromScope(scope: string): Promise<Map<string, { collections: string[] }>> };
+      lexiconManager: {
+        getSpacesFromPermissions(permissions: Iterable<SpacePermission>): Promise<Map<string, { collections: string[] }>>;
+      };
     }).lexiconManager;
+    const parseSpacePerm = (scope: string): SpacePermission => {
+      const parsed = SpacePermission.fromString(scope);
+      assert.ok(parsed, `expected valid SpacePermission: ${scope}`);
+      return parsed;
+    };
     assert.ok(
-      (await fixtureLexiconManager.getSpacesFromScope("space:com.example.group?authority=did:plc:fixture&skey=workspace&action=read")).has(
-        "com.example.group",
-      ),
+      (
+        await fixtureLexiconManager.getSpacesFromPermissions([
+          parseSpacePerm("space:com.example.group?authority=did:plc:fixture&skey=workspace&action=read"),
+        ])
+      ).has("com.example.group"),
       "the PDS lexicon authority resolves its built-in space declaration",
     );
-    const appSpaceTypes = await fixtureLexiconManager.getSpacesFromScope(
-      "space:new.flock.workspace?authority=did:plc:fixture&skey=self&action=read",
-    );
+    const appSpaceTypes = await fixtureLexiconManager.getSpacesFromPermissions([
+      parseSpacePerm("space:new.flock.workspace?authority=did:plc:fixture&skey=self&action=read"),
+    ]);
     assert.deepEqual(
       appSpaceTypes.get("new.flock.workspace")?.collections,
       ["new.flock.directory", "new.flock.app.install", "new.flock.ext.install", "com.atproto.label.record"],
       "the pinned OAuth provider resolves the app's published workspace space declaration",
     );
-    const appInboxTypes = await fixtureLexiconManager.getSpacesFromScope(
-      "space:new.flock.app.inbox?authority=did:plc:fixture&skey=inbox&action=read",
-    );
+    const appInboxTypes = await fixtureLexiconManager.getSpacesFromPermissions([
+      parseSpacePerm("space:new.flock.app.inbox?authority=did:plc:fixture&skey=inbox&action=read"),
+    ]);
     assert.deepEqual(
       appInboxTypes.get("new.flock.app.inbox")?.collections,
       ["new.flock.app.command", "new.flock.app.action", "com.atproto.label.record"],
