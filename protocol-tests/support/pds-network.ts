@@ -18,6 +18,7 @@ import {
   type NodeSavedState,
   type OAuthSession,
 } from "@atproto/oauth-client-node";
+import type { SpacePermission } from "@atproto/oauth-scopes";
 import { DidNotFoundError } from "@flock/client/errors";
 import { groupHostPdsServiceEndpoint, type GroupHostConfig } from "@flock/group-host/config";
 import { startGroupHostServer, type RunningGroupHost } from "@flock/group-host/server";
@@ -62,7 +63,7 @@ export type TestPds = {
     oauthProvider?: {
       issuer: string;
       lexiconManager: {
-        getSpacesFromScope(scope?: string): Promise<Map<string, unknown>>;
+        getSpacesFromPermissions(permissions: Iterable<SpacePermission>): Promise<Map<string, unknown>>;
         getPermissionSetsFromScope(scope?: string): Promise<Map<string, unknown>>;
       };
       authorize(
@@ -476,7 +477,7 @@ export async function createGroupDpopClient(keyLabel = `dpop-${randomUUID()}`): 
 
 /**
  * Approves a real upstream authorization request at `actor.pds.ctx.oauthProvider` (`authorize()` + `setAuthorized()`),
- * running the pinned PDS's real `lexiconManager.getSpacesFromScope()` and `getPermissionSetsFromScope()` checks!
+ * running the pinned PDS's real `lexiconManager.getSpacesFromPermissions()` and `getPermissionSetsFromScope()` checks!
  */
 export async function approveAtRealPersonalPds(actor: NetworkActor, authorizeUrl: URL | string): Promise<string> {
   const url = typeof authorizeUrl === "string" ? new URL(authorizeUrl) : authorizeUrl;

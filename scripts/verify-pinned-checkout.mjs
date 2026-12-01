@@ -5,7 +5,7 @@ import { join, posix, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export const EXPECTED_PIN = {
-  commit: "f839c47e6523a1a7adb367ef70513a3c6688c38b",
+  commit: "fd0f815af7cbbd4db21301449e1036ae70e2c2ce",
   patchPath: "protocol-tests/atproto/strict-credential-expiry.patch",
   patchSha256: "a92f94fd95fd44f445b8de7f0c4f158352f8f578ce020942d10dee3e781f3cf7",
   porcelainStatus: " M packages/space/src/credential.test.ts\n M packages/space/src/credential.ts\n",
@@ -16,14 +16,14 @@ export const EXPECTED_PIN = {
   workingTreeFiles: {
     "packages/space/src/credential.ts": "45b91e701942459675c923af665f5039f8d525c5ce3b5c01462f37606b48494d",
     "packages/space/src/credential.test.ts": "af8394c5a361ef9dfe2e9ea329286a158394aef589611a1d75dca265739e4158",
-    "pnpm-lock.yaml": "9ec7f22274e92778e14c8fa7a494c844b6512c8a43857cf96722211d9bccf298",
+    "pnpm-lock.yaml": "65ffdf43a14b7dcaf8029ec301e24f5ce18bc4174a8637d38da33498b2cf79c4",
     "packages/lex-cli/dist/index.js": "3ee9586459253b4c337c398713ce3dc4d0b6f547ef80469c38735f3eb6b10249",
     "packages/space/dist/credential.js": "c7a97d2c3d354b10495458846b359d720aa2b1f17a32015d923615c75d3b95b6",
     "packages/star/dist/index.js": "8a44a47fc614b50244c59dd25346f74edabd46eb487d5bd2eb7b6d441795f415",
     "packages/dev-env/dist/index.js": "a8c9c16cfe2c5125ff1935b45a16ca23fb8e93fb184432df6064d00cefd5a62c",
   },
-  distFileCount: 19_251,
-  distManifestSha256: "18275cb74339aaefc232cc085d9b201fd5a04f6e4481e64ec714261473592439",
+  distFileCount: 19_409,
+  distManifestSha256: "7d10dfc8c40374bfcaf5b495a63921d5fd586bdea1512354406c169fc3f1dcac",
 };
 
 const DIST_EXTENSIONS = new Set([".js", ".mjs", ".ts", ".mts", ".json", ".map", ".css", ".html"]);

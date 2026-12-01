@@ -21,6 +21,7 @@ export interface InputSchema {
   space: string
   repo: string
   repoRev: string
+  /** SHA-256 digest of the repo's LtHash state. */
   data: Uint8Array
 }
 

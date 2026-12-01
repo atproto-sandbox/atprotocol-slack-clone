@@ -1,4 +1,4 @@
-import { fromLegacySpaceUri, isValidRecordKey, isValidTid } from "@atproto/syntax";
+import { isSpaceAtUriString, isValidRecordKey, isValidTid } from "@atproto/syntax";
 import { sha256 } from "@noble/hashes/sha2";
 import { bytesToHex, utf8ToBytes } from "@noble/hashes/utils";
 import { ATGRP_SPACE_TYPE, COLLECTION, NAMESPACE, SPACE_TYPE } from "./nsids";
@@ -118,13 +118,18 @@ export function spaceUri(authorityDid: string, type: string, skey: string): stri
   return `at:space/${authorityDid}/${type}/${skey}`;
 }
 
+const LEGACY_SPACE_URI_RE = /^at:\/\/(did:[^/]+)\/space\/(.+)$/;
+
 /**
  * Rewrites a legacy alpha space or space-record URI (`at://<did>/space/...`) to canonical `at:space/<did>/...`.
  * Intended ONLY for persisted state migrations, pasted links, and legacy URLs — never for XRPC params, tokens,
  * MAC headers, or STAR archives.
  */
 export function normalizeLegacySpaceUri(uri: string): string {
-  return fromLegacySpaceUri(uri) ?? uri;
+  const match = LEGACY_SPACE_URI_RE.exec(uri);
+  if (!match) return uri;
+  const candidate = `at:space/${match[1]}/${match[2]}`;
+  return isSpaceAtUriString(candidate) ? candidate : uri;
 }
 
 export function groupMetaUri(groupDid: string): string {

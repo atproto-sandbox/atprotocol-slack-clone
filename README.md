@@ -6,7 +6,7 @@ There is no proprietary application database of record for content or membership
 
 **Links:** [**Conference deck (R13 + Flock Desk)**](https://atproto-sandbox.github.io/atprotocol-slack-clone/presentation/r13-flock-conference-deck.html) · [**R12 baseline deck**](https://atproto-sandbox.github.io/atprotocol-slack-clone/presentation/r12-atproto-conference-deck.html) · [**Dual-client demo (MP4)**](https://atproto-sandbox.github.io/atprotocol-slack-clone/media/flock-desk-e2e.mp4) · [**Full E2E video**](https://atproto-sandbox.github.io/atprotocol-slack-clone/media/bdd-session.mp4) · [**Developer Onboarding**](docs/dev-onboarding.md) · [**Architecture**](ARCHITECTURE.md)
 
-> **Status: alpha (R15 Atmosphere Groups `org.atgrp.*` + R14 `at:space/` URIs).** Targets ATProto Spaces proposal 0016 ([PR #5187](https://github.com/bluesky-social/atproto/pull/5187), commit `f839c47e6523a1a7adb367ef70513a3c6688c38b`, npm snapshot `0.0.0-spaces-alpha-20261124235736` + `@atproto/star@0.0.1` + `strict-credential-expiry.patch`) and [**Atmosphere Groups beta**](https://tangled.org/atmospheregroups.org/spec) (`0885261c9cd1af80e89908571f926c2d0c71771f`). Both upstream specs are draft/beta; expect breaking changes when upstream moves, and run `pnpm verify:lexicons` before serving public ATProto PDSes.
+> **Status: beta (R16 graduated `@atproto` Spaces `main` + R15 Atmosphere Groups `org.atgrp.*`).** Targets merged ATProto Spaces ([`bluesky-social/atproto#6031`](https://github.com/bluesky-social/atproto/pull/6031) on `main`, commit `fd0f815af7cbbd4db21301449e1036ae70e2c2ce`, graduated `@atproto/space@0.1.0` / `@atproto/star@0.1.0` / `@atproto/oauth-scopes@0.6.0` + `strict-credential-expiry.patch`) and [**Atmosphere Groups beta**](https://tangled.org/atmospheregroups.org/spec) (`0885261c9cd1af80e89908571f926c2d0c71771f`). Run `pnpm verify:lexicons` before serving public ATProto PDSes.
 
 ## End-to-end demo
 
@@ -36,7 +36,7 @@ New to **atproto Spaces** and **Atmosphere Groups (`org.atgrp.*`)**? Start with 
 
 Requires Node `22.17` (`.nvmrc`) and `pnpm@11.11.0` (`corepack pnpm`). The local playground spins up two in-memory personal PDS hosts, an Atmosphere Groups Group Host, a PLC directory, the Operator, and the Next.js web app against the pinned `@atproto` checkout.
 
-1. Check out and build the pinned `@atproto` Spaces revision (`f839c47e6523a1a7adb367ef70513a3c6688c38b`) next to this repo as `atproto-spaces-r14` and apply `protocol-tests/atproto/strict-credential-expiry.patch` (`scripts/verify-pinned-checkout.mjs` verifies the exact tree and `19,251` compiled `dist` files). Full steps: [`docs/protocol/atproto-spaces-pin.md`](docs/protocol/atproto-spaces-pin.md).
+1. Check out and build the pinned `@atproto` Spaces revision (`fd0f815af7cbbd4db21301449e1036ae70e2c2ce`) next to this repo as `atproto-spaces-r16` and apply `protocol-tests/atproto/strict-credential-expiry.patch` (`scripts/verify-pinned-checkout.mjs` verifies the exact tree and `19,409` compiled `dist` files). Full steps: [`docs/protocol/atproto-spaces-pin.md`](docs/protocol/atproto-spaces-pin.md).
 2. Install and build:
 
    ```sh
@@ -47,7 +47,7 @@ Requires Node `22.17` (`.nvmrc`) and `pnpm@11.11.0` (`corepack pnpm`). The local
 3. Start the playground:
 
    ```sh
-   ATPROTO_PINNED_CHECKOUT=../atproto-spaces-r14 corepack pnpm playground
+   ATPROTO_PINNED_CHECKOUT=../atproto-spaces-r16 corepack pnpm playground
    ```
 
    It prints the local web URL, PDS/Group-Host/PLC endpoints, and four ready-made personal accounts (`alice.test`, `bob.test2`, `carol.test2`, `dave.test`), all with password `playground-pass`. Enter the account's DID into the sign-in box. State lives in memory and a temporary folder that disappears on exit.
@@ -82,7 +82,7 @@ Before serving users on public ATProto PDSes, publish `_lexicon.atgrp.org`, `_le
 
 *(Note: R12's `pnpm reconcile` / `reconcile-workspaces.ts` was retired in R13 because `org.atgrp.policy` evaluates live `role/*` and `membership/*` records directly without per-space member-list fan-out drift.)*
 
-Set `ATPROTO_PINNED_CHECKOUT=../atproto-spaces-r14` (and `ATPROTO_PIN_CHECKOUT=../atproto-spaces-r14` for `codegen:lex`) when running pinned suites.
+Set `ATPROTO_PINNED_CHECKOUT=../atproto-spaces-r16` (and `ATPROTO_PIN_CHECKOUT=../atproto-spaces-r16` for `codegen:lex`) when running pinned suites.
 
 ## Conference deck (R13 + Flock Desk)
 

@@ -30,7 +30,7 @@ function walkJsonFiles(dir: string): string[] {
 
 /**
  * Complete 104-file SHA-256 manifest: all 32 `org.atgrp.*` lexicons (`0885261c`) +
- * all 72 `com.atproto.*` lexicons (`f839c47e`).
+ * all 72 `com.atproto.*` lexicons (`fd0f815af7`).
  */
 const UPSTREAM_104_MANIFEST: Readonly<Record<string, string>> = {
   "com/atproto/identity/getRecommendedDidCredentials.json": "f222de8a6a87aa75760b658fc0d061ad8b533cf49eb4e52631043f3d9a9300d3",
@@ -76,7 +76,7 @@ const UPSTREAM_104_MANIFEST: Readonly<Record<string, string>> = {
   "com/atproto/space/confirmRegistration.json": "2106ca2cc0b65904598c897ae9f2b073291e848062defedb83b407bce6c5bfc4",
   "com/atproto/space/createRecord.json": "68096c1db83b3bf5ae838484838736f8d9cd11b36af4c7d85f137247fa09df3e",
   "com/atproto/space/createSpace.json": "2170fbc10ef8131be1b84a2cff43bc4da22672ef5a453e7d1a9abe3a2926a88b",
-  "com/atproto/space/defs.json": "5c2bd0a2b56cee247134130c4e1ef0a77a06bb17b31acbb4c215ff115ce30773",
+  "com/atproto/space/defs.json": "7665a2f69d13faa2bb9eb06c2559258233c522a8bf008db927a20afd9b65733a",
   "com/atproto/space/deleteRecord.json": "716d5630574ec436cbcfdd2f0cf6135f8ad755d824a04687c6b6a2c0e2d3f35e",
   "com/atproto/space/deleteSpace.json": "75c6495e3869746b8a8938329fec799f888c29dc48cb66c7c27b99958bbc7851",
   "com/atproto/space/exportSpaceMeta.json": "4b0143467d32f6df11f0777aad1136b4d54810ef7e3e755bc205bf4161c8d821",
@@ -94,7 +94,7 @@ const UPSTREAM_104_MANIFEST: Readonly<Record<string, string>> = {
   "com/atproto/space/listSpaces.json": "c00ce606a5c33216500f56efa1455dfa598f00ba8a13309f7e9ab607d7b4f6f6",
   "com/atproto/space/listWriters.json": "578ee071717ed69138ceb0a2ff35612c7886ece24c0e504b473ec63ae7eab235",
   "com/atproto/space/notifyCredentialsRevoked.json": "76912fbb0fb4f0fe502369677c248c20961a423b26979695a018aacd60c5a3a2",
-  "com/atproto/space/notifyRepoUpdate.json": "da73df5dc5c842691bf22df263069c4f8efc35bb5166938ee1212a017655a9f2",
+  "com/atproto/space/notifyRepoUpdate.json": "f6e1ce466b81f8282d6e1fdae92e2b5dbb1dae981fa2d67e79f9197195f619ef",
   "com/atproto/space/notifySpaceUpdate.json": "5923893c9d567669029be5e6a6b6f7cd2527362473d1878786d01ed4c91dd7a7",
   "com/atproto/space/policy.json": "7bb190b2ad91a583eda91133879a61519de994538112ba2fd0ed3343e00696a5",
   "com/atproto/space/putRecord.json": "f26555cdaf69705f7cfa8b15392bb916d9600cebd7eff7b12671524b1e43161e",

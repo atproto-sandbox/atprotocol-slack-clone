@@ -27,7 +27,7 @@ All Node services (`apps/group-host`, `apps/operator`, `apps/echo-bot`, `apps/we
 
 ### Why this gate is mandatory
 
-On pinned ATProto personal PDSes (`oauth-provider.ts`, `lexicon-manager.ts`), `OAuthProvider.authorize()` calls `lexiconManager.getSpacesFromScope()`, which resolves **every non-wildcard `space:<spaceType>` NSID** in `memberGrantScopes` and `appGrantScopes` via DNS TXT (`_lexicon.<authority>`) → XRPC `com.atproto.repo.getRecord(collection="com.atproto.lexicon.schema")`. Using spelled-out `ATGRP_PARTICIPATE_SCOPES` avoids resolving `include:org.atgrp.authParticipate` on personal PDSes, **not** resolving `space:org.atgrp.{meta,members,inbox}` or `space:new.flock.*`!
+On pinned ATProto personal PDSes (`oauth-provider.ts`, `lexicon-manager.ts`), `OAuthProvider.authorize()` calls `lexiconManager.getSpacesFromPermissions()`, which requires resolving **every bare (no `collection=...`) non-wildcard `space:<spaceType>` NSID** in `memberGrantScopes` and `appGrantScopes` via DNS TXT (`_lexicon.<authority>`) → XRPC `com.atproto.repo.getRecord(collection="com.atproto.lexicon.schema")` (and looks up named-collection spaces for consent display). Using spelled-out `ATGRP_PARTICIPATE_SCOPES` avoids resolving `include:org.atgrp.authParticipate` on personal PDSes, **not** resolving bare `space:org.atgrp.{meta,members,inbox}` (`members` is bare via `action=read_self`/`action=read`) or `space:new.flock.*`!
 
 In local/CI tests and `pnpm playground`, `publishAppLexicons` seeds `TestNetworkNoAppView`'s in-memory `lexiconAuthority`. Because upstream Atmosphere Groups (`org.atgrp.*`) is still in beta, public DNS publication must be verified explicitly before launch.
 

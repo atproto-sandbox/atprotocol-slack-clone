@@ -96,7 +96,7 @@ How can a user be sure they are seeing *every* message they should be? This spli
 
 | Dimension | Details |
 |---|---|
-| **Failure Mode** | Flock currently pins an alpha ATProto Spaces checkout (`f839c47e` + `strict-credential-expiry.patch`) and Atmosphere Groups beta (`0885261c`). Upstream breaking changes in `@atproto/space`, PDS endpoints, or `org.atgrp.*` before stabilization could break deployed independent clients; conversely, public PDSes must adopt Permissioned Spaces before general users can connect without custom PDSes. |
+| **Failure Mode** | Flock currently pins a merged `@atproto` Spaces `main` checkout (`fd0f815af7` + `strict-credential-expiry.patch`) and Atmosphere Groups beta (`0885261c`). Upstream breaking changes in `@atproto/space`, PDS endpoints (e.g. `#6086` OAuth-only enforcement), or `org.atgrp.*` before stabilization could break deployed independent clients; conversely, public PDSes must adopt Permissioned Spaces before general users can connect without custom PDSes. |
 | **Already Mitigated Today** | Cryptographic pin verification (`verify-pinned-checkout.mjs`), tracked upstream protocol requests (`.ai/upstream/U1`–`U12`), and strict separation of `org.atgrp.*` vs `new.flock.*` lexicons. |
 | **Open Risk** | Production launch requires public DNS `_lexicon.*` publication, upstream landing of `strict-credential-expiry.patch` (and U1–U12 items), and a formal Lexicon versioning/deprecation policy before third-party clients ship to end users. |
 

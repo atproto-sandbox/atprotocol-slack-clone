@@ -84,7 +84,10 @@ test("real browsers complete OAuth, workspace sharing, private-channel requests,
     await page.locator("input[name=password]").fill(password);
     await page.getByRole("button", { name: "Sign in", exact: true }).click();
     await page.getByRole("button", { name: "Authorize", exact: true }).waitFor({ state: "visible" });
-    assert.match(await page.locator("body").innerText(), /Access permissioned spaces/);
+    assert.match(
+      await page.locator("body").innerText(),
+      /Spaces[\s\S]*All Channel spaces[\s\S]*Spaces can hold private data/,
+    );
     // Signing in is the browser's own session: one grant on the PDS for reading and writing the account's spaces,
     // OpenSocial group participation, the operator's methods and direct messages.
     const browserScope = await page.evaluate(() => String((window as unknown as { __authorizeData?: { scope?: string } }).__authorizeData?.scope ?? ""));

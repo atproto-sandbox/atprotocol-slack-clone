@@ -2408,6 +2408,7 @@ export const schemaDict = {
           },
           data: {
             type: 'bytes',
+            description: "SHA-256 digest of the repo's LtHash state.",
           },
           spaceRev: {
             type: 'string',
@@ -3460,6 +3461,7 @@ export const schemaDict = {
               },
               data: {
                 type: 'bytes',
+                description: "SHA-256 digest of the repo's LtHash state.",
               },
             },
           },

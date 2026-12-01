@@ -7,14 +7,14 @@
     "./*": "./src/*.ts"
   },
   "dependencies": {
-    "@atproto/crypto": "0.0.0-spaces-alpha-20261124235736",
+    "@atproto/crypto": "0.5.9",
     "@atproto/lex-data": "0.1.11",
-    "@atproto/lexicon": "0.0.0-spaces-alpha-20261124235736",
-    "@atproto/oauth-scopes": "0.0.0-spaces-alpha-20261124235736",
-    "@atproto/space": "0.0.0-spaces-alpha-20261124235736",
-    "@atproto/star": "0.0.1",
-    "@atproto/syntax": "0.0.0-spaces-alpha-20261124235736",
-    "@atproto/xrpc": "0.0.0-spaces-alpha-20261124235736",
+    "@atproto/lexicon": "0.7.23",
+    "@atproto/oauth-scopes": "0.6.0",
+    "@atproto/space": "0.1.0",
+    "@atproto/star": "0.1.0",
+    "@atproto/syntax": "0.8.0",
+    "@atproto/xrpc": "0.8.22",
     "@noble/hashes": "1.8.0",
     "multiformats": "13.4.2"
   }
